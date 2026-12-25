@@ -3,28 +3,28 @@ name = "s-expr-core"
 version = "0.4.1"
 edition = "2021"
 description = "Shared S-expression core with spans, errors, and canonical pretty-printing"
-license = "Apache-2.0"
-repository = "https://github.com/vkozio/s-expr-core"
 readme = "README.md"
-keywords = ["s-expression", "parser", "sexp"]
-categories = ["parsing", "data-structures", "development-tools"]
-
-[dependencies]
-thiserror = "1"
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+repository = "https://github.com/vkozio/s-expr-core"
+license = "Apache-2.0"
+keywords = ["parser", "s-expression", "sexp"]
+categories = ["data-structures", "development-tools", "parsing"]
 
 [features]
 default = []
-serde = ["dep:serde"]
 json = ["dep:serde_json"]
+serde = ["dep:serde"]
+
+[[bench]]
+harness = false
+name = "parse_pretty"
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
 
 [dev-dependencies]
 criterion = "0.8"
-
-[[bench]]
-name = "parse_pretty"
-harness = false
 
 [workspace]
 members = ["fuzz", "wasm"]
