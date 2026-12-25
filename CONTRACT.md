@@ -79,6 +79,7 @@ A conforming implementation under the default dialect:
 
 - MUST accept the following constructs:
   - Lists delimited by left and right parentheses.
+  - Square-bracket lists and brace lists only when the dialect enables them (section 4.3). The default dialect MUST NOT treat `[`, `]`, `{`, `}` as delimiters. It MUST treat them as symbol text.
   - Atoms separated by whitespace.
   - Line comments starting with a single semicolon character and extending to the end of the line.
 - MUST support arbitrarily nested lists, subject only to explicit resource limits (see section 9).
@@ -133,6 +134,19 @@ An implementation MAY internally represent or recognize additional escape sequen
 - It MUST reject any input that is not accepted by the grammar above when operating in the default dialect.
 - It MUST document any dialect options that extend the accepted language beyond this grammar, and such options MUST be disabled by default.
 
+## 4.3 Optional bracket lists
+
+A dialect MAY enable square-bracket lists `[...]` and brace lists `{...}` independently.
+
+- Parentheses always delimit lists.
+- Each kind MUST match its own closer. The parser MUST reject a mismatched closer. The parser MUST report the expected closer and the found character, with the span of the closer.
+- An unclosed list at end of input MUST fail for every kind.
+- Bracket kind is syntax only. It carries no semantics.
+- The data model MUST expose the kind on each list node. The printer MUST emit the stored delimiters. The roundtrip invariant (section 8.2) MUST hold per kind.
+- Nesting depth limits MUST count every kind.
+- `[` and `{` inside strings and comments stay literal text.
+- With a kind disabled, its delimiter characters stay ordinary symbol text. The accepted language under the default dialect MUST NOT change.
+
 # 5. Data Model
 
 ## 5.1 Logical types
@@ -140,7 +154,7 @@ An implementation MAY internally represent or recognize additional escape sequen
 An implementation MUST expose logical types equivalent to the following:
 
 - Expr
-  - List: ordered sequence of Node values.
+  - List: a bracket kind (paren, square, or brace) plus an ordered sequence of Node values.
   - Atom: a single AtomKind value.
 - AtomKind
   - Symbol
@@ -220,6 +234,7 @@ The Rust reference implementation of this contract (the s-expr-core crate) MUST 
   - Span
   - Position
   - AtomKind
+  - BracketKind
   - Expr
   - Node
   - DialectConfig
@@ -316,6 +331,10 @@ An implementation MUST provide a configuration object (referred to here as Diale
   - Whether booleans are recognized as a distinct AtomKind.
   - Whether keywords are recognized as a distinct AtomKind.
   - Whether additional numeric formats are accepted.
+- Bracket lists
+  - Whether square-bracket lists are enabled.
+  - Whether brace lists are enabled.
+  - Both MUST default to disabled. Parentheses always delimit lists.
 
 The default DialectConfig MUST:
 
@@ -352,6 +371,7 @@ The following changes are considered backward-compatible for a conforming implem
 - Adding new optional dialect configuration fields that default to preserving existing behavior.
 - Extending ErrorDetails with additional fields while keeping existing fields stable.
 - Adding new helper APIs that are purely additive and do not change the semantics of existing functions.
+- Adding an opt-in bracket kind to the list node, when the default dialect keeps the prior tokenization. The Rust reference shape change `List(Vec<Node>)` to `List(BracketKind, Vec<Node>)` is a source-level break for direct constructors. Consumers MUST update matches and constructors. The accepted language under the default dialect MUST NOT change.
 
 ## 10.2 Breaking changes
 
@@ -404,8 +424,9 @@ It never fails and never panics.
 
 ## 12.3 Recovery rules
 
-- An unexpected `)` is an error and is skipped.
-- EOF inside lists closes every open list; an `UnbalancedParen` error is reported at each open paren, with the error span equal to the `(`.
+- An unexpected closing delimiter is an error and is skipped.
+- A mismatched closer is an error. The recovering parser closes the open list with its own kind and continues.
+- EOF inside lists closes every open list; an `UnbalancedParen` error is reported at each open delimiter, with the error span equal to the opener.
 - An unterminated string ends at end of line: an error is reported, the string node keeps the text up to there, and parsing continues on the next line.
 - A bad atom becomes an `Expr::Error(raw)` node plus an error.
 - A limit exceeded is an error; the subtree is replaced by one `Expr::Error` node covering it.

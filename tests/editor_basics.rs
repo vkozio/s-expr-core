@@ -7,7 +7,7 @@ fn atom_kinds(nodes: &[Node]) -> Vec<AtomKind> {
     fn collect(expr: &Expr, out: &mut Vec<AtomKind>) {
         match expr {
             Expr::Atom(a) => out.push(a.clone()),
-            Expr::List(children) => {
+            Expr::List(_, children) => {
                 for c in children {
                     collect(&c.expr, out);
                 }
@@ -107,7 +107,7 @@ fn node_at_finds_innermost_path() {
     // start of atom 'a' (byte 1): [root, a]
     let path = node_at(&nodes, 1);
     assert_eq!(path.len(), 2);
-    assert!(matches!(path[0].expr, Expr::List(_)));
+    assert!(matches!(path[0].expr, Expr::List(..)));
     assert!(matches!(path[1].expr, Expr::Atom(AtomKind::Symbol(ref s)) if s == "a"));
 
     // middle of atom 'b' (byte 4): [root, inner, b]
@@ -123,7 +123,7 @@ fn node_at_finds_innermost_path() {
     // on '(' (byte 0): only the root list
     let path = node_at(&nodes, 0);
     assert_eq!(path.len(), 1);
-    assert!(matches!(path[0].expr, Expr::List(_)));
+    assert!(matches!(path[0].expr, Expr::List(..)));
 
     // on ')' of inner list (byte 8): [root, inner]
     let path = node_at(&nodes, 8);

@@ -9,7 +9,7 @@ enum LogicalExpr {
 fn to_logical_expr(expr: &Expr) -> LogicalExpr {
     match expr {
         Expr::Atom(a) => LogicalExpr::Atom(a.clone()),
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             let logical_children = children
                 .iter()
                 .map(|n| to_logical_expr(&n.expr))

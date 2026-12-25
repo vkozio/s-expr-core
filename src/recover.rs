@@ -1,4 +1,4 @@
-use crate::ast::{AtomKind, Expr, Node};
+use crate::ast::{AtomKind, BracketKind, Expr, Node};
 use crate::dialect::{DialectConfig, BLOCK_COMMENT_CLOSE, BLOCK_COMMENT_OPEN};
 use crate::error::{ErrorDetails, LimitKind, ParseError, ParseErrorCode};
 use crate::lexer::{Token, TokenKind};
@@ -37,18 +37,26 @@ pub fn parse_recovering(input: &str, dialect: &DialectConfig) -> Recovered {
         i = next_i;
     }
 
-    // EOF inside lists: report an UnbalancedParen error at every open paren in source
-    // order, then close the lists innermost-first to build a tree.
+    // EOF inside lists: report an UnbalancedParen error at every open delimiter in
+    // source order, then close the lists innermost-first to build a tree.
     for frame in &ctx.stack {
+        let message = if frame.kind == BracketKind::Paren {
+            "Unclosed list at end of input".to_string()
+        } else {
+            format!(
+                "Unclosed list: expected '{}' at end of input",
+                frame.kind.close_char()
+            )
+        };
         ctx.errors.push(ParseError::new(
             ParseErrorCode::UnbalancedParen,
-            "Unclosed list at end of input",
+            message,
             frame.open,
         ));
     }
     while let Some(frame) = ctx.stack.pop() {
         let span = Span::new(frame.open.start, eof);
-        let node = Node::list(frame.children, span);
+        let node = Node::list_with(frame.kind, frame.children, span);
         ctx.place_node(node);
     }
 
@@ -70,11 +78,12 @@ fn atom_kind(kind: &TokenKind) -> AtomKind {
         TokenKind::String(s) => AtomKind::String(s.clone()),
         TokenKind::Boolean(b) => AtomKind::Boolean(*b),
         TokenKind::Keyword(k) => AtomKind::Keyword(k.clone()),
-        TokenKind::LParen | TokenKind::RParen => unreachable!("paren token passed as atom"),
+        TokenKind::Open(_) | TokenKind::Close(_) => unreachable!("delimiter token passed as atom"),
     }
 }
 
 struct Frame {
+    kind: BracketKind,
     children: Vec<Node>,
     open: Span,
 }
@@ -107,7 +116,7 @@ impl<'a> ParserCtx<'a> {
                 (i + 1, false)
             }
             ScanItem::Token(tok) => match tok.kind {
-                TokenKind::LParen => {
+                TokenKind::Open(kind) => {
                     let depth = self.stack.len() + 1;
                     if let Some(max) = self.dialect.limits.max_depth {
                         if depth > max {
@@ -128,30 +137,52 @@ impl<'a> ParserCtx<'a> {
                         }
                     }
                     self.stack.push(Frame {
+                        kind,
                         children: Vec::new(),
                         open: tok.span,
                     });
                     (i + 1, false)
                 }
-                TokenKind::RParen => {
-                    if let Some(frame) = self.stack.pop() {
-                        let span = Span::new(frame.open.start, tok.span.end);
-                        let node = Node::list(frame.children, span);
-                        self.place_node(node);
-                    } else {
-                        self.errors.push(ParseError::with_details(
-                            ParseErrorCode::UnbalancedParen,
-                            "Unmatched closing parenthesis",
-                            tok.span,
-                            ErrorDetails {
-                                expected: vec![
-                                    "atom".to_string(),
-                                    "list".to_string(),
-                                    "end-of-input".to_string(),
-                                ],
-                                found: Some(")".to_string()),
-                            },
-                        ));
+                TokenKind::Close(kind) => {
+                    match self.stack.pop() {
+                        Some(frame) if frame.kind == kind => {
+                            let span = Span::new(frame.open.start, tok.span.end);
+                            let node = Node::list_with(kind, frame.children, span);
+                            self.place_node(node);
+                        }
+                        Some(frame) => {
+                            self.errors.push(ParseError::with_details(
+                                ParseErrorCode::UnbalancedParen,
+                                format!(
+                                    "Mismatched delimiter: expected '{}', found '{}'",
+                                    frame.kind.close_char(),
+                                    kind.close_char()
+                                ),
+                                tok.span,
+                                ErrorDetails {
+                                    expected: vec![frame.kind.close_char().to_string()],
+                                    found: Some(kind.close_char().to_string()),
+                                },
+                            ));
+                            let span = Span::new(frame.open.start, tok.span.end);
+                            let node = Node::list_with(frame.kind, frame.children, span);
+                            self.place_node(node);
+                        }
+                        None => {
+                            self.errors.push(ParseError::with_details(
+                                ParseErrorCode::UnbalancedParen,
+                                format!("Unmatched closing delimiter '{}'", kind.close_char()),
+                                tok.span,
+                                ErrorDetails {
+                                    expected: vec![
+                                        "atom".to_string(),
+                                        "list".to_string(),
+                                        "end-of-input".to_string(),
+                                    ],
+                                    found: Some(kind.close_char().to_string()),
+                                },
+                            ));
+                        }
                     }
                     (i + 1, false)
                 }
@@ -378,17 +409,25 @@ impl<'a> Scanner<'a> {
             };
             let start = self.pos;
             match ch {
-                '(' => {
+                '(' | '[' | '{'
+                    if BracketKind::from_open_char(ch)
+                        .is_some_and(|kind| self.dialect.bracket_enabled(kind)) =>
+                {
+                    let kind = BracketKind::from_open_char(ch).unwrap();
                     self.bump();
                     items.push(ScanItem::Token(Token {
-                        kind: TokenKind::LParen,
+                        kind: TokenKind::Open(kind),
                         span: self.span_from(start),
                     }));
                 }
-                ')' => {
+                ')' | ']' | '}'
+                    if BracketKind::from_close_char(ch)
+                        .is_some_and(|kind| self.dialect.bracket_enabled(kind)) =>
+                {
+                    let kind = BracketKind::from_close_char(ch).unwrap();
                     self.bump();
                     items.push(ScanItem::Token(Token {
-                        kind: TokenKind::RParen,
+                        kind: TokenKind::Close(kind),
                         span: self.span_from(start),
                     }));
                 }
@@ -485,8 +524,7 @@ impl<'a> Scanner<'a> {
             match ch_opt {
                 Some(ch)
                     if !ch.is_whitespace()
-                        && ch != '('
-                        && ch != ')'
+                        && !self.is_delimiter(ch)
                         && (!self.dialect.enable_comments || ch != self.dialect.comment_prefix)
                         && !(self.dialect.enable_block_comments
                             && self.starts_with(BLOCK_COMMENT_OPEN)) =>
@@ -529,6 +567,16 @@ impl<'a> Scanner<'a> {
             TokenKind::Symbol(buf)
         };
         items.push(ScanItem::Token(Token { kind, span }));
+    }
+
+    /// Whether `ch` acts as a list delimiter under this dialect.
+    /// Parentheses always do. Square brackets and braces do only
+    /// when their dialect flag is set. Otherwise they are symbol text.
+    fn is_delimiter(&self, ch: char) -> bool {
+        match BracketKind::from_open_char(ch).or_else(|| BracketKind::from_close_char(ch)) {
+            Some(kind) => self.dialect.bracket_enabled(kind),
+            None => false,
+        }
     }
 }
 
@@ -580,7 +628,8 @@ fn try_lex_float(text: &str) -> Option<TokenKind> {
 }
 
 /// Skip the balanced group opened at `open`, returning its raw text, the position just
-/// past the matching `)`, and the index of the first item after that `)`.
+/// past the matching closer, and the index of the first item after that closer.
+/// Any closing delimiter ends the group. The scan does not check kinds.
 fn skip_group(
     input: &str,
     items: &[ScanItem],
@@ -596,8 +645,8 @@ fn skip_group(
         }
         if let ScanItem::Token(tok) = &items[idx] {
             match tok.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
+                TokenKind::Open(_) => depth += 1,
+                TokenKind::Close(_) => {
                     depth -= 1;
                     if depth == 0 {
                         let raw = &input[open.start.byte as usize..tok.span.end.byte as usize];

@@ -38,7 +38,7 @@ fn unclosed_list_at_eof_one_level() {
     let src = "(a b";
     let rec = parse_recovering(src, &DialectConfig::default());
     assert_eq!(rec.nodes.len(), 1);
-    assert!(matches!(&rec.nodes[0].expr, Expr::List(_)));
+    assert!(matches!(&rec.nodes[0].expr, Expr::List(..)));
     assert_eq!(rec.errors.len(), 1);
     assert_eq!(rec.errors[0].code, ParseErrorCode::UnbalancedParen);
     // error span is the '('
@@ -61,10 +61,10 @@ fn unclosed_lists_nested() {
     assert_eq!(rec.errors[1].span.start.byte, 3);
     assert_eq!(rec.nodes.len(), 1);
     match &rec.nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 2);
             assert!(matches!(&children[0].expr, Expr::Atom(AtomKind::Symbol(s)) if s == "a"));
-            assert!(matches!(&children[1].expr, Expr::List(_)));
+            assert!(matches!(&children[1].expr, Expr::List(..)));
         }
         _ => panic!("expected root list"),
     }
@@ -76,7 +76,7 @@ fn extra_close_paren_is_skipped() {
     let src = "(a))";
     let rec = parse_recovering(src, &DialectConfig::default());
     assert_eq!(rec.nodes.len(), 1);
-    assert!(matches!(&rec.nodes[0].expr, Expr::List(_)));
+    assert!(matches!(&rec.nodes[0].expr, Expr::List(..)));
     assert_eq!(rec.errors.len(), 1);
     assert_eq!(rec.errors[0].code, ParseErrorCode::UnbalancedParen);
     assert_eq!(rec.errors[0].span.start.byte, 3);
@@ -89,7 +89,7 @@ fn unterminated_string_ends_at_eol_and_parsing_continues() {
     let rec = parse_recovering(src, &DialectConfig::default());
     assert_eq!(rec.nodes.len(), 2);
     assert!(matches!(&rec.nodes[0].expr, Expr::Atom(AtomKind::String(s)) if s == "abc"));
-    assert!(matches!(&rec.nodes[1].expr, Expr::List(_)));
+    assert!(matches!(&rec.nodes[1].expr, Expr::List(..)));
     let unterminated = rec
         .errors
         .iter()
@@ -123,7 +123,7 @@ fn depth_limit_hit_replaces_subtree_with_error_node() {
     let rec = parse_recovering(src, &dialect);
     assert_eq!(rec.nodes.len(), 1);
     match &rec.nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 2);
             assert!(matches!(&children[0].expr, Expr::Atom(AtomKind::Symbol(s)) if s == "a"));
             match &children[1].expr {

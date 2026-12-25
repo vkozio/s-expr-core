@@ -1,5 +1,5 @@
 use crate::error::ParseErrorCode;
-use crate::{parse, pretty_print, AtomKind, DialectConfig, Expr, Limits, Node};
+use crate::{parse, pretty_print, AtomKind, BracketKind, DialectConfig, Expr, Limits, Node};
 
 #[test]
 fn parses_simple_list_with_spans() {
@@ -12,7 +12,7 @@ fn parses_simple_list_with_spans() {
     assert_eq!(list.span.end.byte, src.len() as u32);
 
     match &list.expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 2);
             for child in children {
                 assert!(child.span.start.byte < child.span.end.byte);
@@ -28,7 +28,7 @@ fn parses_comments_and_whitespace_in_default_dialect() {
     let nodes = parse(src).expect("parse ok");
     assert_eq!(nodes.len(), 1);
     match &nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 2);
         }
         _ => panic!("expected single list"),
@@ -40,7 +40,7 @@ fn supports_booleans_and_keywords_in_default_dialect() {
     let nodes = parse("(true false :kw)").expect("parse ok");
     assert_eq!(nodes.len(), 1);
     match &nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 3);
             let atoms: Vec<&AtomKind> = children
                 .iter()
@@ -66,7 +66,7 @@ fn dialect_can_disable_comments() {
     let nodes = crate::parse_with_dialect("(foo;bar)", &dialect).expect("parse ok");
     assert_eq!(nodes.len(), 1);
     match &nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 1);
             match &children[0].expr {
                 Expr::Atom(AtomKind::Symbol(s)) => assert_eq!(s, "foo;bar"),
@@ -188,4 +188,101 @@ fn escape_string_roundtrips_through_parser() {
     let src = format!("(\"{escaped}\")");
     let nodes = parse(&src).expect("parse ok");
     assert_eq!(nodes[0].as_list().unwrap()[0].as_string(), Some(s));
+}
+
+#[test]
+fn parses_bracket_lists_roundtrip() {
+    let dialect = DialectConfig {
+        enable_square_brackets: true,
+        enable_brace_brackets: true,
+        ..DialectConfig::default()
+    };
+    let src = "(a [b] {c} [d {e}])";
+    let nodes = crate::parse_with_dialect(src, &dialect).expect("parse ok");
+    assert_eq!(pretty_print(&nodes), src);
+    let kids = nodes[0].as_list().expect("list");
+    assert_eq!(nodes[0].kind(), Some(BracketKind::Paren));
+    assert_eq!(kids[1].kind(), Some(BracketKind::Square));
+    assert_eq!(kids[2].kind(), Some(BracketKind::Brace));
+    assert_eq!(kids[3].kind(), Some(BracketKind::Square));
+}
+
+#[test]
+fn square_and_paren_kinds_differ() {
+    let dialect = DialectConfig {
+        enable_square_brackets: true,
+        ..DialectConfig::default()
+    };
+    let sq = crate::parse_with_dialect("[b]", &dialect).expect("parse ok");
+    let pa = parse("(b)").expect("parse ok");
+    assert_ne!(sq[0].expr, pa[0].expr);
+}
+
+#[test]
+fn mismatched_delimiters_error_with_details() {
+    let dialect = DialectConfig {
+        enable_square_brackets: true,
+        enable_brace_brackets: true,
+        ..DialectConfig::default()
+    };
+    for (src, expected, found) in [("[a)", "]", ")"), ("{a]", "}", "]"), ("(a]", ")", "]")] {
+        let err = crate::parse_with_dialect(src, &dialect).expect_err("should fail");
+        assert!(matches!(err.code, ParseErrorCode::UnbalancedParen), "{src}");
+        let details = err.details.expect("details");
+        assert_eq!(details.expected, vec![expected.to_string()], "{src}");
+        assert_eq!(details.found.as_deref(), Some(found), "{src}");
+        assert_eq!(err.span.start.byte, (src.len() - 1) as u32, "{src}");
+    }
+}
+
+#[test]
+fn unclosed_brackets_error_at_eof() {
+    let dialect = DialectConfig {
+        enable_square_brackets: true,
+        enable_brace_brackets: true,
+        ..DialectConfig::default()
+    };
+    for src in ["[a", "{a", "[[1"] {
+        let err = crate::parse_with_dialect(src, &dialect).expect_err("should fail");
+        assert!(matches!(err.code, ParseErrorCode::UnbalancedParen), "{src}");
+        assert!(err.span.start.byte < err.span.end.byte, "{src}");
+    }
+}
+
+#[test]
+fn default_dialect_keeps_brackets_as_symbol_text() {
+    // Default config: brackets stay symbol characters (v0.4.1 behavior).
+    let nodes = parse("[a]").expect("parse ok");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].as_symbol(), Some("[a]"));
+}
+
+#[test]
+fn nested_mixed_and_empty_lists() {
+    let dialect = DialectConfig {
+        enable_square_brackets: true,
+        enable_brace_brackets: true,
+        ..DialectConfig::default()
+    };
+    let nodes = crate::parse_with_dialect("[[1 2] [3 {4}]] [] {}", &dialect).expect("parse ok");
+    assert_eq!(pretty_print(&nodes), "[[1 2] [3 {4}]]\n[]\n{}");
+    assert_eq!(nodes[1].kind(), Some(BracketKind::Square));
+    assert!(nodes[1].as_list().unwrap().is_empty());
+    assert!(nodes[2].as_list().unwrap().is_empty());
+}
+
+#[test]
+fn depth_limit_counts_mixed_brackets() {
+    let dialect = DialectConfig {
+        enable_square_brackets: true,
+        enable_brace_brackets: true,
+        limits: Limits {
+            max_depth: Some(2),
+            max_list_length: None,
+            max_nodes: None,
+        },
+        ..DialectConfig::default()
+    };
+    let err = crate::parse_with_dialect("(a [b {c}])", &dialect).expect_err("should fail");
+    assert!(matches!(err.code, ParseErrorCode::LimitExceeded(_)));
 }

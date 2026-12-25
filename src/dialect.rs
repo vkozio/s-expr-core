@@ -1,3 +1,4 @@
+use crate::ast::BracketKind;
 use crate::limits::Limits;
 
 /// Opening delimiter of a block comment.
@@ -20,6 +21,12 @@ pub struct DialectConfig {
     pub enable_floats: bool,
     /// Whether keywords like `:foo` are recognized as a distinct atom kind.
     pub enable_keywords: bool,
+    /// Whether square brackets `[ ... ]` act as list delimiters.
+    /// Disabled by default: `[` and `]` stay ordinary symbol characters.
+    pub enable_square_brackets: bool,
+    /// Whether braces `{ ... }` act as list delimiters.
+    /// Disabled by default: `{` and `}` stay ordinary symbol characters.
+    pub enable_brace_brackets: bool,
     /// Resource limits for parsing; see Limits for details.
     pub limits: Limits,
 }
@@ -34,7 +41,20 @@ impl DialectConfig {
             enable_booleans: true,
             enable_floats: true,
             enable_keywords: true,
+            enable_square_brackets: false,
+            enable_brace_brackets: false,
             limits: Limits::default(),
+        }
+    }
+
+    /// Whether lists with the given bracket kind parse as lists.
+    /// Parentheses always parse as lists. Square brackets and braces
+    /// parse as lists only when the matching flag is set.
+    pub const fn bracket_enabled(&self, kind: BracketKind) -> bool {
+        match kind {
+            BracketKind::Paren => true,
+            BracketKind::Square => self.enable_square_brackets,
+            BracketKind::Brace => self.enable_brace_brackets,
         }
     }
 }

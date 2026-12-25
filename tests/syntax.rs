@@ -1,5 +1,6 @@
 use s_expr_core::{
-    parse, parse_with_trivia, pretty_print_with_comments, AtomKind, Expr, Node, ParseErrorCode,
+    parse, parse_with_dialect, parse_with_trivia, pretty_print, pretty_print_with_comments,
+    AtomKind, BracketKind, DialectConfig, Expr, Node, ParseErrorCode,
 };
 
 fn expect_single_list(src: &str) -> Vec<Node> {
@@ -25,7 +26,7 @@ fn accepts_core_syntax_constructs() {
     let nodes = expect_single_list(src);
     let root = &nodes[0];
     match &root.expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             // (program <stage> <stage>)
             assert_eq!(children.len(), 3);
             // First child is the symbol "program"
@@ -44,7 +45,7 @@ fn accepts_comments_and_whitespace_as_ws() {
     let nodes = expect_single_list(src);
 
     match &nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 2);
             for child in children {
                 match &child.expr {
@@ -62,7 +63,7 @@ fn block_comments_are_skipped() {
     let src = "(a #| hi |# b)";
     let nodes = expect_single_list(src);
     match &nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 2);
             for child in children {
                 match &child.expr {
@@ -80,7 +81,7 @@ fn block_comments_nest() {
     let src = "(a #| x #| y |# z |# b)";
     let nodes = expect_single_list(src);
     match &nodes[0].expr {
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             assert_eq!(children.len(), 2);
         }
         other => panic!("expected list, got {:?}", other),
@@ -92,7 +93,7 @@ fn block_comments_can_span_lines() {
     let src = "(a #| line1\nline2\r\nline3 |# b)";
     let nodes = expect_single_list(src);
     match &nodes[0].expr {
-        Expr::List(children) => assert_eq!(children.len(), 2),
+        Expr::List(_, children) => assert_eq!(children.len(), 2),
         other => panic!("expected list, got {:?}", other),
     }
 }
@@ -134,7 +135,7 @@ fn block_comments_roundtrip_through_pretty_with_comments() {
         parse_with_trivia(&printed, &s_expr_core::DialectConfig::default()).expect("reparse ok");
     fn syms(ns: &[Node]) -> Vec<&str> {
         match &ns[0].expr {
-            Expr::List(children) => children
+            Expr::List(_, children) => children
                 .iter()
                 .filter_map(|n| match &n.expr {
                     Expr::Atom(AtomKind::Symbol(s)) => Some(s.as_str()),
@@ -188,4 +189,29 @@ fn rejects_invalid_string_escape_sequence() {
         "unexpected error code: {:?}",
         err.code
     );
+}
+
+#[test]
+fn bracket_kinds_roundtrip_and_comments() {
+    let dialect = DialectConfig {
+        enable_square_brackets: true,
+        enable_brace_brackets: true,
+        ..DialectConfig::default()
+    };
+    let src = "(a [b] {c} [d {e}])";
+    let nodes = parse_with_dialect(src, &dialect).expect("parse ok");
+    assert_eq!(pretty_print(&nodes), src);
+    assert_eq!(nodes[0].kind(), Some(BracketKind::Paren));
+
+    // Brackets inside strings and comments stay literal text.
+    let nodes = parse_with_dialect("(\"[x]\" ; {y}\n z)", &dialect).expect("parse ok");
+    assert_eq!(pretty_print(&nodes), "(\"[x]\" z)");
+
+    // Comments inside a square list keep the square delimiters.
+    let (nodes, comments) = parse_with_trivia("[a ; note\n b]", &dialect).expect("parse ok");
+    let out = pretty_print_with_comments(&nodes, &comments);
+    assert!(out.starts_with("[a"), "printed: {out}");
+    assert!(out.ends_with("b]"), "printed: {out}");
+    let (nodes2, _) = parse_with_trivia(&out, &dialect).expect("reparse ok");
+    assert_eq!(nodes2[0].kind(), Some(BracketKind::Square));
 }

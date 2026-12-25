@@ -1,4 +1,4 @@
-use crate::ast::{AtomKind, Node};
+use crate::ast::{AtomKind, BracketKind, Node};
 use crate::dialect::DialectConfig;
 use crate::error::{ErrorDetails, LimitKind, ParseError, ParseErrorCode};
 use crate::lexer::{Lexer, Token, TokenKind};
@@ -35,23 +35,25 @@ pub fn parse_with_trivia(
     parse_with_limit_inner(input, dialect, &dialect.limits, true)
 }
 
+type StackFrame = (BracketKind, Vec<Node>, Position);
+
 fn handle_token(
     token: Token,
     roots: &mut Vec<Node>,
-    stack: &mut Vec<(Vec<Node>, Position)>,
+    stack: &mut Vec<StackFrame>,
     total_nodes: &mut usize,
     limits: &Limits,
 ) -> Result<(), ParseError> {
     match token.kind {
-        TokenKind::LParen => {
+        TokenKind::Open(kind) => {
             enforce_depth_limit(stack, limits, token.span)?;
-            stack.push((Vec::new(), token.span.start));
+            stack.push((kind, Vec::new(), token.span.start));
         }
-        TokenKind::RParen => {
-            let (children, start_pos) = stack.pop().ok_or_else(|| {
+        TokenKind::Close(kind) => {
+            let (open_kind, children, start_pos) = stack.pop().ok_or_else(|| {
                 ParseError::with_details(
                     ParseErrorCode::UnbalancedParen,
-                    "Unmatched closing parenthesis",
+                    format!("Unmatched closing delimiter '{}'", kind.close_char()),
                     token.span,
                     ErrorDetails {
                         expected: vec![
@@ -59,19 +61,34 @@ fn handle_token(
                             "list".to_string(),
                             "end-of-input".to_string(),
                         ],
-                        found: Some(")".to_string()),
+                        found: Some(kind.close_char().to_string()),
                     },
                 )
             })?;
+            if open_kind != kind {
+                return Err(ParseError::with_details(
+                    ParseErrorCode::UnbalancedParen,
+                    format!(
+                        "Mismatched delimiter: expected '{}', found '{}'",
+                        open_kind.close_char(),
+                        kind.close_char()
+                    ),
+                    token.span,
+                    ErrorDetails {
+                        expected: vec![open_kind.close_char().to_string()],
+                        found: Some(kind.close_char().to_string()),
+                    },
+                ));
+            }
 
             let span = Span::new(start_pos, token.span.end);
-            let node = Node::list(children, span);
+            let node = Node::list_with(kind, children, span);
             *total_nodes = total_nodes
                 .checked_add(1)
                 .ok_or_else(|| limit_overflow_error(LimitKind::NodeCount, span))?;
             enforce_node_limit(*total_nodes, limits, span)?;
 
-            if let Some((ref mut parent_children, _)) = stack.last_mut() {
+            if let Some((_, ref mut parent_children, _)) = stack.last_mut() {
                 enforce_list_length_limit(parent_children.len() + 1, limits, span)?;
                 parent_children.push(node);
             } else {
@@ -138,18 +155,26 @@ fn parse_with_limit_inner(
 ) -> Result<(Vec<Node>, Vec<Comment>), ParseError> {
     let mut lexer = Lexer::new(input, dialect).with_collect_comments(collect_comments);
     let mut roots: Vec<Node> = Vec::new();
-    let mut stack: Vec<(Vec<Node>, Position)> = Vec::new();
+    let mut stack: Vec<StackFrame> = Vec::new();
     let mut total_nodes: usize = 0;
 
     while let Some(token) = lexer.next_token()? {
         handle_token(token, &mut roots, &mut stack, &mut total_nodes, limits)?;
     }
 
-    if let Some((_, start_pos)) = stack.pop() {
+    if let Some((kind, _, start_pos)) = stack.pop() {
         let span = Span::new(start_pos, lexer.position());
+        let message = if kind == BracketKind::Paren {
+            "Unclosed list at end of input".to_string()
+        } else {
+            format!(
+                "Unclosed list: expected '{}' at end of input",
+                kind.close_char()
+            )
+        };
         return Err(ParseError::new(
             ParseErrorCode::UnbalancedParen,
-            "Unclosed list at end of input",
+            message,
             span,
         ));
     }
@@ -161,7 +186,7 @@ fn push_atom(
     atom: AtomKind,
     span: Span,
     roots: &mut Vec<Node>,
-    stack: &mut [(Vec<Node>, Position)],
+    stack: &mut [StackFrame],
     total_nodes: &mut usize,
     limits: &Limits,
 ) -> Result<(), ParseError> {
@@ -171,7 +196,7 @@ fn push_atom(
         .ok_or_else(|| limit_overflow_error(LimitKind::NodeCount, span))?;
     enforce_node_limit(*total_nodes, limits, span)?;
 
-    if let Some((ref mut children, _)) = stack.last_mut() {
+    if let Some((_, ref mut children, _)) = stack.last_mut() {
         enforce_list_length_limit(children.len() + 1, limits, span)?;
         children.push(node);
     } else {
@@ -181,7 +206,7 @@ fn push_atom(
 }
 
 fn enforce_depth_limit(
-    stack: &[(Vec<Node>, Position)],
+    stack: &[StackFrame],
     limits: &Limits,
     span: Span,
 ) -> Result<(), ParseError> {

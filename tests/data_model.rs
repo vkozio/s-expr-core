@@ -3,7 +3,7 @@ use s_expr_core::{parse, Expr, Node, Span};
 fn collect_all_nodes<'a>(nodes: &'a [Node], out: &mut Vec<&'a Node>) {
     for node in nodes {
         out.push(node);
-        if let Expr::List(children) = &node.expr {
+        if let Expr::List(_, children) = &node.expr {
             collect_all_nodes(children, out);
         }
     }
@@ -49,7 +49,7 @@ fn list_spans_enclose_child_spans_and_preserve_order() {
     let root = &nodes[0];
     let root_span = root.span;
     let children = match &root.expr {
-        Expr::List(children) => children,
+        Expr::List(_, children) => children,
         other => panic!("expected list at root, got {:?}", other),
     };
 
@@ -64,7 +64,7 @@ fn list_spans_enclose_child_spans_and_preserve_order() {
         other => panic!("expected atom in position 1, got {:?}", other),
     }
     match &children[2].expr {
-        Expr::List(nested) => {
+        Expr::List(_, nested) => {
             assert_eq!(nested.len(), 2);
         }
         other => panic!("expected nested list in position 2, got {:?}", other),

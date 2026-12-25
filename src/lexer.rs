@@ -1,3 +1,4 @@
+use crate::ast::BracketKind;
 use crate::dialect::{DialectConfig, BLOCK_COMMENT_CLOSE, BLOCK_COMMENT_OPEN};
 use crate::error::{ErrorDetails, ParseError, ParseErrorCode};
 use crate::span::{Position, Span};
@@ -5,8 +6,8 @@ use crate::trivia::{Comment, CommentKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
-    LParen,
-    RParen,
+    Open(BracketKind),
+    Close(BracketKind),
     Symbol(String),
     Integer(i64),
     Float(f64),
@@ -197,17 +198,21 @@ impl<'a> Lexer<'a> {
             None => return Ok(None),
         };
 
-        if ch == '(' {
+        if let Some(kind) =
+            BracketKind::from_open_char(ch).filter(|kind| self.dialect.bracket_enabled(*kind))
+        {
             self.bump();
             return Ok(Some(Token {
-                kind: TokenKind::LParen,
+                kind: TokenKind::Open(kind),
                 span: self.span_from(start_pos),
             }));
         }
-        if ch == ')' {
+        if let Some(kind) =
+            BracketKind::from_close_char(ch).filter(|kind| self.dialect.bracket_enabled(*kind))
+        {
             self.bump();
             return Ok(Some(Token {
-                kind: TokenKind::RParen,
+                kind: TokenKind::Close(kind),
                 span: self.span_from(start_pos),
             }));
         }
@@ -290,8 +295,7 @@ impl<'a> Lexer<'a> {
             match ch_opt {
                 Some(ch)
                     if !ch.is_whitespace()
-                        && ch != '('
-                        && ch != ')'
+                        && !self.is_delimiter(ch)
                         && (!self.dialect.enable_comments || ch != self.dialect.comment_prefix)
                         && !(self.dialect.enable_block_comments
                             && self.starts_with(BLOCK_COMMENT_OPEN)) =>
@@ -350,6 +354,15 @@ impl<'a> Lexer<'a> {
         }))
     }
 
+    /// Whether `ch` acts as a list delimiter under this dialect.
+    /// Parentheses always do. Square brackets and braces do only
+    /// when their dialect flag is set. Otherwise they are symbol text.
+    fn is_delimiter(&self, ch: char) -> bool {
+        match BracketKind::from_open_char(ch).or_else(|| BracketKind::from_close_char(ch)) {
+            Some(kind) => self.dialect.bracket_enabled(kind),
+            None => false,
+        }
+    }
     fn try_lex_integer(&self, text: &str, span: Span) -> Option<Token> {
         let mut chars = text.chars();
         if let Some(first) = chars.next() {

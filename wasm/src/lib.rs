@@ -4,7 +4,8 @@ use serde::Serialize;
 use serde_wasm_bindgen::to_value;
 
 use s_expr_core::{
-    parse, pretty_print, AtomKind, Expr, Node, ParseError, ParseErrorCode, Position, Span,
+    parse, pretty_print, AtomKind, BracketKind, Expr, Node, ParseError, ParseErrorCode, Position,
+    Span,
 };
 
 // JS-facing shapes
@@ -87,7 +88,7 @@ fn js_expr(expr: Expr) -> JsExpr {
         Expr::Atom(atom) => JsExpr::Atom {
             atom: js_atom(atom),
         },
-        Expr::List(children) => {
+        Expr::List(_, children) => {
             let js_children = children.into_iter().map(js_node).collect::<Vec<JsNode>>();
             JsExpr::List {
                 children: js_children,
@@ -193,7 +194,7 @@ mod tests {
             span,
         };
         let list_node = Node {
-            expr: Expr::List(vec![int_node, kw_node]),
+            expr: Expr::List(BracketKind::Paren, vec![int_node, kw_node]),
             span,
         };
 

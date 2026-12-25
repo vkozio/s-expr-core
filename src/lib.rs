@@ -17,7 +17,7 @@ mod trivia;
 #[cfg(test)]
 mod tests;
 
-pub use crate::ast::{AtomKind, Expr, Node};
+pub use crate::ast::{AtomKind, BracketKind, Expr, Node};
 pub use crate::dialect::DialectConfig;
 pub use crate::error::{ErrorDetails, ParseError, ParseErrorCode};
 pub use crate::iter::{AtomIter, ExprIter};

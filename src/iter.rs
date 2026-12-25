@@ -20,7 +20,7 @@ impl<'a> Iterator for ExprIter<'a> {
         loop {
             let iter = self.stack.last_mut()?;
             if let Some(node) = iter.next() {
-                if let Expr::List(children) = &node.expr {
+                if let Expr::List(_, children) = &node.expr {
                     if !children.is_empty() {
                         self.stack.push(children.iter());
                     }
@@ -82,7 +82,7 @@ mod tests {
         let labels: Vec<String> = kinds
             .into_iter()
             .map(|e| match e {
-                Expr::List(_) => "list".to_string(),
+                Expr::List(..) => "list".to_string(),
                 Expr::Atom(AtomKind::Symbol(s)) => s.clone(),
                 other => format!("{other:?}"),
             })

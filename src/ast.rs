@@ -11,10 +11,66 @@ pub enum AtomKind {
     Keyword(String),
 }
 
+/// Delimiter kind of a list node.
+///
+/// The kind is syntax only. It carries no semantics. Consumers assign
+/// meaning to each kind in their own dialect.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BracketKind {
+    /// `( ... )`. The default kind.
+    #[default]
+    Paren,
+    /// `[ ... ]`.
+    Square,
+    /// `{ ... }`.
+    Brace,
+}
+
+impl BracketKind {
+    /// The opening delimiter character.
+    pub const fn open_char(self) -> char {
+        match self {
+            BracketKind::Paren => '(',
+            BracketKind::Square => '[',
+            BracketKind::Brace => '{',
+        }
+    }
+
+    /// The closing delimiter character.
+    pub const fn close_char(self) -> char {
+        match self {
+            BracketKind::Paren => ')',
+            BracketKind::Square => ']',
+            BracketKind::Brace => '}',
+        }
+    }
+
+    /// The kind for an opening delimiter character, if any.
+    pub const fn from_open_char(ch: char) -> Option<Self> {
+        match ch {
+            '(' => Some(BracketKind::Paren),
+            '[' => Some(BracketKind::Square),
+            '{' => Some(BracketKind::Brace),
+            _ => None,
+        }
+    }
+
+    /// The kind for a closing delimiter character, if any.
+    pub const fn from_close_char(ch: char) -> Option<Self> {
+        match ch {
+            ')' => Some(BracketKind::Paren),
+            ']' => Some(BracketKind::Square),
+            '}' => Some(BracketKind::Brace),
+            _ => None,
+        }
+    }
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
-    List(Vec<Node>),
+    List(BracketKind, Vec<Node>),
     Atom(AtomKind),
     /// Raw text of an unparseable piece (produced only by recovering parsing).
     Error(String),
@@ -29,8 +85,13 @@ pub struct Node {
 
 impl Node {
     pub fn list(children: Vec<Node>, span: Span) -> Self {
+        Self::list_with(BracketKind::Paren, children, span)
+    }
+
+    /// Build a list node with an explicit bracket kind.
+    pub fn list_with(kind: BracketKind, children: Vec<Node>, span: Span) -> Self {
         Node {
-            expr: Expr::List(children),
+            expr: Expr::List(kind, children),
             span,
         }
     }
@@ -45,7 +106,15 @@ impl Node {
     /// The children if this node is a list, else `None`.
     pub fn as_list(&self) -> Option<&[Node]> {
         match &self.expr {
-            Expr::List(children) => Some(children),
+            Expr::List(_, children) => Some(children),
+            _ => None,
+        }
+    }
+
+    /// The bracket kind if this node is a list, else `None`.
+    pub const fn kind(&self) -> Option<BracketKind> {
+        match &self.expr {
+            Expr::List(kind, _) => Some(*kind),
             _ => None,
         }
     }

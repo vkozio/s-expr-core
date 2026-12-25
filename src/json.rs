@@ -6,22 +6,52 @@
 //! text so non-finite values (`nan`, `inf`, `-inf`) survive. Spans are not
 //! part of the logical AST and are dropped; use [`crate::SourceMap`]-style
 //! bookkeeping on the consumer side if spans are needed.
-//!
-//! Mapping:
-//! - `Expr::List(ch)` → `[child, …]`
-//! - `Expr::Atom(AtomKind::Boolean(b))` → `true` / `false`
-//! - `Expr::Atom(AtomKind::Symbol(s))` → `{"sym": s}`
-//! - `Expr::Atom(AtomKind::String(s))` → `{"str": s}`
-//! - `Expr::Atom(AtomKind::Integer(n))` → `{"int": n}`
-//! - `Expr::Atom(AtomKind::Float(f))` → `{"float": "<canonical text>"}`
-//! - `Expr::Atom(AtomKind::Keyword(k))` → `{"kw": k}`
-//! - `Expr::Error(t)` → `{"error": t}`
-
+/// Lossless conversion between the s-expr AST and JSON.
+///
+/// This is a generic, syntax-independent machine form of the parse tree: a
+/// paren list is a JSON array, a square list is a single-key `list` object,
+/// a brace list is a single-key `listbrace` object, and every atom kind is a
+/// single-key tagged object so no two kinds collide on round-trip. Floats are
+/// carried as their canonical text so non-finite values (`nan`, `inf`, `-inf`)
+/// survive. Spans are not part of the logical AST and are dropped; use
+/// bookkeeping on the consumer side if spans are needed.
+///
+/// Mapping:
+/// - `Expr::List(Paren, ch)` → `[child, …]`
+/// - `Expr::List(Square, ch)` → `{"list": [child, …]}`
+/// - `Expr::List(Brace, ch)` → `{"listbrace": [child, …]}`
+/// - `Expr::Atom(AtomKind::Boolean(b))` → `true` / `false`
+/// - `Expr::Atom(AtomKind::Symbol(s))` → `{"sym": s}`
+/// - `Expr::Atom(AtomKind::String(s))` → `{"str": s}`
+/// - `Expr::Atom(AtomKind::Integer(n))` → `{"int": n}`
+/// - `Expr::Atom(AtomKind::Float(f))` → `{"float": "<canonical text>"}`
+/// - `Expr::Atom(AtomKind::Keyword(k))` → `{"kw": k}`
+/// - `Expr::Error(t)` → `{"error": t}`
 use serde_json::Value;
 
-use crate::ast::{AtomKind, Expr, Node};
+use crate::ast::{AtomKind, BracketKind, Expr, Node};
 use crate::span::Span;
 
+fn bracket_kind(tag: &str) -> Result<BracketKind, JsonError> {
+    match tag {
+        "square" => Ok(BracketKind::Square),
+        "brace" => Ok(BracketKind::Brace),
+        other => Err(JsonError(format!("unknown bracket kind `{other}`"))),
+    }
+}
+
+/// Decode one child of a bracketed list payload.
+fn decode_bracket_children(val: &Value, tag: &str) -> Result<Expr, JsonError> {
+    let kind = bracket_kind(tag)?;
+    let items = val
+        .as_array()
+        .ok_or_else(|| JsonError("tagged `list` value must be an array".into()))?;
+    let mut children = Vec::with_capacity(items.len());
+    for item in items {
+        children.push(value_to_node(item, Span::default())?);
+    }
+    Ok(Expr::List(kind, children))
+}
 /// An error decoding a JSON value into an s-expr expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonError(pub String);
@@ -64,7 +94,17 @@ fn obj(key: &str, value: Value) -> Value {
 /// Encode an expression as JSON.
 pub fn expr_to_value(e: &Expr) -> Value {
     match e {
-        Expr::List(children) => Value::Array(children.iter().map(node_to_value).collect()),
+        Expr::List(kind, children) => match kind {
+            BracketKind::Paren => Value::Array(children.iter().map(node_to_value).collect()),
+            BracketKind::Square => obj(
+                "list",
+                Value::Array(children.iter().map(node_to_value).collect()),
+            ),
+            BracketKind::Brace => obj(
+                "listbrace",
+                Value::Array(children.iter().map(node_to_value).collect()),
+            ),
+        },
         Expr::Atom(AtomKind::Boolean(b)) => Value::Bool(*b),
         Expr::Atom(AtomKind::Symbol(s)) => obj("sym", Value::String(s.clone())),
         Expr::Atom(AtomKind::String(s)) => obj("str", Value::String(s.clone())),
@@ -88,7 +128,7 @@ pub fn value_to_expr(v: &Value) -> Result<Expr, JsonError> {
             for item in items {
                 children.push(value_to_node(item, Span::default())?);
             }
-            Ok(Expr::List(children))
+            Ok(Expr::List(BracketKind::Paren, children))
         }
         Value::Bool(b) => Ok(Expr::Atom(AtomKind::Boolean(*b))),
         Value::Object(map) => {
@@ -119,6 +159,8 @@ pub fn value_to_expr(v: &Value) -> Result<Expr, JsonError> {
                     Ok(Expr::Atom(AtomKind::Float(f)))
                 }
                 "error" => Ok(Expr::Error(tag_string(val, "error")?)),
+                "list" => decode_bracket_children(val, "square"),
+                "listbrace" => decode_bracket_children(val, "brace"),
                 other => Err(JsonError(format!("unknown atom tag `{other}`"))),
             }
         }
@@ -162,9 +204,10 @@ mod tests {
         // The decoded kinds are exactly the source kinds.
         let v = node_to_value(&nodes[0]);
         let back = value_to_node(&v, Span::default()).expect("decode ok");
-        let Expr::List(children) = &back.expr else {
+        let Expr::List(kind, children) = &back.expr else {
             panic!("expected a list");
         };
+        assert_eq!(*kind, BracketKind::Paren);
         assert_eq!(children[0].as_symbol(), Some("foo"));
         assert_eq!(children[1].as_integer(), Some(1));
         assert_eq!(children[2].as_integer(), Some(-2));
@@ -177,16 +220,20 @@ mod tests {
 
     #[test]
     fn roundtrip_preserves_nonfinite_floats() {
-        let list = Expr::List(vec![
-            Node::atom(AtomKind::Float(f64::NAN), Span::default()),
-            Node::atom(AtomKind::Float(f64::INFINITY), Span::default()),
-            Node::atom(AtomKind::Float(f64::NEG_INFINITY), Span::default()),
-        ]);
+        let list = Expr::List(
+            BracketKind::Paren,
+            vec![
+                Node::atom(AtomKind::Float(f64::NAN), Span::default()),
+                Node::atom(AtomKind::Float(f64::INFINITY), Span::default()),
+                Node::atom(AtomKind::Float(f64::NEG_INFINITY), Span::default()),
+            ],
+        );
         assert_json_roundtrip(&list);
         let back = value_to_expr(&expr_to_value(&list)).expect("decode ok");
-        let Expr::List(children) = back else {
+        let Expr::List(kind, children) = back else {
             panic!("expected a list");
         };
+        assert_eq!(kind, BracketKind::Paren);
         assert!(children[0].as_float().unwrap().is_nan());
         assert_eq!(children[1].as_float(), Some(f64::INFINITY));
         assert_eq!(children[2].as_float(), Some(f64::NEG_INFINITY));
@@ -206,5 +253,25 @@ mod tests {
             value_to_expr(&kw).unwrap(),
             Expr::Atom(AtomKind::Keyword("kw".into()))
         );
+    }
+
+    #[test]
+    fn bracket_kinds_roundtrip() {
+        for kind in [BracketKind::Square, BracketKind::Brace] {
+            let list = Expr::List(
+                kind,
+                vec![Node::atom(AtomKind::Integer(1), Span::default())],
+            );
+            assert_json_roundtrip(&list);
+            let back = value_to_expr(&expr_to_value(&list)).expect("decode ok");
+            let Expr::List(back_kind, _) = back else {
+                panic!("expected a list");
+            };
+            assert_eq!(back_kind, kind);
+        }
+        // Square and brace never collide.
+        let sq = expr_to_value(&Expr::List(BracketKind::Square, vec![]));
+        let br = expr_to_value(&Expr::List(BracketKind::Brace, vec![]));
+        assert_ne!(sq, br);
     }
 }

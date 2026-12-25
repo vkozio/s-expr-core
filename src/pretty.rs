@@ -21,15 +21,15 @@ pub fn pretty_print(nodes: &[Node]) -> String {
 fn fmt_expr(expr: &Expr, out: &mut String) {
     match expr {
         Expr::Atom(atom) => fmt_atom(atom, out),
-        Expr::List(children) => {
-            out.push('(');
+        Expr::List(kind, children) => {
+            out.push(kind.open_char());
             for (i, child) in children.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
                 fmt_expr(&child.expr, out);
             }
-            out.push(')');
+            out.push(kind.close_char());
         }
         Expr::Error(text) => out.push_str(text),
     }
@@ -89,9 +89,9 @@ fn fmt_atom(atom: &AtomKind, out: &mut String) {
 /// When `comments` is empty this returns exactly what [`pretty_print`] returns.
 /// Otherwise each comment is emitted on its own line, using `;`, before the node
 /// that follows it in the source at that node's indentation. Comments after the
-/// last element of a list stay inside the list before `)`; comments after the
-/// last top-level node are emitted at the end. A comment that originally shared
-/// a line with a node may move to its own line.
+/// last element of a list stay inside the list before its closing delimiter;
+/// comments after the last top-level node are emitted at the end. A comment
+/// that originally shared a line with a node may move to its own line.
 pub fn pretty_print_with_comments(nodes: &[Node], comments: &[Comment]) -> String {
     if comments.is_empty() {
         return pretty_print(nodes);
@@ -131,8 +131,8 @@ fn fmt_node(
     }
     let inner_comment =
         *cursor < comments.len() && comments[*cursor].span.start.byte < node.span.end.byte;
-    let children = match &node.expr {
-        Expr::List(children) if inner_comment => children,
+    let (kind, children) = match &node.expr {
+        Expr::List(kind, children) if inner_comment => (*kind, children),
         // No comment inside: the same text as `pretty_print`.
         expr => {
             let mut s = String::new();
@@ -141,10 +141,11 @@ fn fmt_node(
             return;
         }
     };
-    // A list with comments inside breaks: its leading atoms stay on the `(` line until the first
-    // comment, then one element per line, `)` at the end of the last element's line.
+    // A list with comments inside breaks: its leading atoms stay on the opening
+    // line until the first comment, then one element per line, with the closing
+    // delimiter at the end of the last element's line.
     let mut rest = &children[..];
-    let mut open = format!("{indent}(");
+    let mut open = format!("{indent}{}", kind.open_char());
     while let Some(first) = rest.first() {
         let comment_before = comments[*cursor].span.end.byte <= first.span.start.byte;
         if !matches!(first.expr, Expr::Atom(_)) || comment_before {
@@ -167,9 +168,9 @@ fn fmt_node(
         last_is_comment = true;
     }
     if last_is_comment {
-        lines.push(format!("{indent})"));
+        lines.push(format!("{indent}{}", kind.close_char()));
     } else if let Some(last) = lines.last_mut() {
-        last.push(')');
+        last.push(kind.close_char());
     }
 }
 

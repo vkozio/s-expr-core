@@ -21,7 +21,7 @@ s-expr-core = "0.1"
 
 ## **API:**
 
-Types `Span`, `Position`, `AtomKind`, `Expr`, `Node`, `DialectConfig`, `Limits`,
+Types `Span`, `Position`, `AtomKind`, `BracketKind`, `Expr`, `Node`, `DialectConfig`, `Limits`,
 `ParseError`, `ParseErrorCode`, `ErrorDetails`.
 
 Functions: `parse`, `parse_with_dialect`, `parse_with_limit`, `pretty_print`, `node_at`.
@@ -32,7 +32,27 @@ Helpers: `LineIndex`.
 
 See [CONTRACT.md](CONTRACT.md) for the full contract and grammar.
 
-**Changelog:** v0.2.0 adds the `AtomKind::Float` atom (lexed from literals like `1.5`,
+**Bracket lists.** A list node stores a `BracketKind` (`Paren`, `Square`, `Brace`).
+The printer emits the matching delimiters. The default dialect accepts only `(...)`.
+It lexes `[`, `]`, `{`, `}` as ordinary symbol text. That matches v0.4.1 behavior.
+Set `DialectConfig::enable_square_brackets` or `enable_brace_brackets` to parse
+`[...]` or `{...}` as lists. The two kinds are independent. A mismatched closer
+fails with `UnbalancedParen`. The error names the expected closer and the found
+character. Consumers assign meaning to each kind. The core assigns none.
+
+```rust
+let mut dialect = s_expr_core::DialectConfig::default();
+dialect.enable_square_brackets = true;
+dialect.enable_brace_brackets = true;
+let nodes = s_expr_core::parse_with_dialect("(a [b] {c})", &dialect).expect("parse ok");
+assert_eq!(s_expr_core::pretty_print(&nodes), "(a [b] {c})");
+assert_eq!(nodes[0].as_list().unwrap()[1].kind(), Some(s_expr_core::BracketKind::Square));
+```
+
+**Changelog:** v0.5.0 adds `BracketKind` and the two opt-in bracket flags above.
+`Expr::List` changes from `List(Vec<Node>)` to `List(BracketKind, Vec<Node>)`.
+Update direct constructors and matches. Use `Node::list` for paren lists and
+`Node::list_with` for other kinds. v0.2.0 adds the `AtomKind::Float` atom (lexed from literals like `1.5`,
 `-0.25`, `1e9`, `2.5E-3`; gated by `DialectConfig::enable_floats`, default on), plus
 `node_at` and `LineIndex`.
 

@@ -20,7 +20,7 @@ pub fn node_at<'a>(nodes: &'a [Node], byte: u32) -> Vec<&'a Node> {
             Some(node) => {
                 path.push(node);
                 match &node.expr {
-                    Expr::List(children) => current = children,
+                    Expr::List(_, children) => current = children,
                     Expr::Atom(_) => break,
                     Expr::Error(_) => break,
                 }
