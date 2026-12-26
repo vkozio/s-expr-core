@@ -157,11 +157,20 @@ Costs:
 - Two print paths remain intentionally: the canonical printer and the
   lossless formatter serve different jobs.
 
-## Open questions
+## Resolved questions
 
-1. `Parameter` stores full text including the prefix. Confirm this over a
-   stripped name plus dialect at the print site.
-2. Formatter strictness defaults to preserving error text (lossless). Confirm
-   refusal is opt-in through `strict_errors`.
-3. A bare keyword listed in `allowed` but not in `flags` is treated as a
-   missing option value. Confirm no consumer needs a bare keyword as a value.
+The following points were open during design. The shipped behavior and the
+crate test suite settle them.
+
+1. `Parameter` stores the full text including the configured prefix. The
+   prefix is not stripped at parse time; consumers render and strip it with
+   the same dialect config. Covered by the parameter atom tests.
+2. The formatter preserves `Expr::Error` text by default (lossless). Refusal is
+   opt-in through `FormatConfig::strict_errors`, which makes formatting return
+   `None` when the recovered tree contains an error node. Covered by the
+   formatter lossless and strict tests.
+3. A keyword listed in `allowed` but not in `flags` is a value option. When it
+   has no following node, `Slots::options` returns
+   `ParseErrorCode::MissingOptionValue`. A bare keyword used as a positional
+   value is not supported; consumers model keyword-shaped values as a nested
+   list instead. Covered by the slots missing-value test.
