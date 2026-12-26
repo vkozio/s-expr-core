@@ -1,4 +1,4 @@
-use s_expr_core::{parse, Expr, Node, Span};
+use s_expr_core::{Expr, Node, Span, parse};
 
 fn collect_all_nodes<'a>(nodes: &'a [Node], out: &mut Vec<&'a Node>) {
     for node in nodes {

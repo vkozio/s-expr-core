@@ -20,10 +20,10 @@ impl<'a> Iterator for ExprIter<'a> {
         loop {
             let iter = self.stack.last_mut()?;
             if let Some(node) = iter.next() {
-                if let Expr::List(_, children) = &node.expr {
-                    if !children.is_empty() {
-                        self.stack.push(children.iter());
-                    }
+                if let Expr::List(_, children) = &node.expr
+                    && !children.is_empty()
+                {
+                    self.stack.push(children.iter());
                 }
                 return Some(node);
             } else {

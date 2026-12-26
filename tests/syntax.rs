@@ -1,6 +1,6 @@
 use s_expr_core::{
-    parse, parse_with_dialect, parse_with_trivia, pretty_print, pretty_print_with_comments,
-    AtomKind, BracketKind, DialectConfig, Expr, Node, ParseErrorCode,
+    AtomKind, BracketKind, DialectConfig, Expr, Node, ParseErrorCode, parse, parse_with_dialect,
+    parse_with_trivia, pretty_print, pretty_print_with_comments,
 };
 
 fn expect_single_list(src: &str) -> Vec<Node> {

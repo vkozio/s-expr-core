@@ -1,14 +1,21 @@
+use crate::error::{ParseError, ParseErrorCode};
 use crate::span::Span;
-
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtomKind {
     Symbol(String),
     String(String),
     Integer(i64),
+    /// Unsigned integer literal `<digits>u` (opt-in dialect mode `uint_suffix`).
+    Unsigned(u64),
     Float(f64),
     Boolean(bool),
     Keyword(String),
+    /// Parameter atom storing full text including the configured prefix
+    /// (opt-in dialect mode `parameter_prefix`).
+    Parameter(String),
+    /// Value word atom (opt-in dialect mode `value_words`).
+    Word(String),
 }
 
 /// Delimiter kind of a list node.
@@ -171,5 +178,57 @@ impl Node {
             Expr::Atom(AtomKind::Boolean(b)) => Some(*b),
             _ => None,
         }
+    }
+
+    /// The value if this node is an unsigned atom, else `None`.
+    pub const fn as_unsigned(&self) -> Option<u64> {
+        match &self.expr {
+            Expr::Atom(AtomKind::Unsigned(n)) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The parameter text (including its prefix) if this node is a parameter atom, else `None`.
+    pub fn as_parameter(&self) -> Option<&str> {
+        match &self.expr {
+            Expr::Atom(AtomKind::Parameter(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The value word text if this node is a word atom, else `None`.
+    pub fn as_word(&self) -> Option<&str> {
+        match &self.expr {
+            Expr::Atom(AtomKind::Word(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Require a symbol atom, or return `ParseError::InvalidAtom` at this node's span.
+    pub fn expect_symbol(&self) -> Result<&str, ParseError> {
+        self.as_symbol().ok_or_else(|| {
+            ParseError::new(ParseErrorCode::InvalidAtom, "expected symbol", self.span)
+        })
+    }
+
+    /// Require a keyword atom, or return `ParseError::InvalidAtom` at this node's span.
+    pub fn expect_keyword(&self) -> Result<&str, ParseError> {
+        self.as_keyword().ok_or_else(|| {
+            ParseError::new(ParseErrorCode::InvalidAtom, "expected keyword", self.span)
+        })
+    }
+
+    /// Require a string atom, or return `ParseError::InvalidAtom` at this node's span.
+    pub fn expect_string(&self) -> Result<&str, ParseError> {
+        self.as_string().ok_or_else(|| {
+            ParseError::new(ParseErrorCode::InvalidAtom, "expected string", self.span)
+        })
+    }
+
+    /// Require an integer atom, or return `ParseError::InvalidAtom` at this node's span.
+    pub fn expect_integer(&self) -> Result<i64, ParseError> {
+        self.as_integer().ok_or_else(|| {
+            ParseError::new(ParseErrorCode::InvalidAtom, "expected integer", self.span)
+        })
     }
 }

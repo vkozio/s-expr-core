@@ -17,6 +17,32 @@ pub enum ParseErrorCode {
     UnterminatedBlockComment,
     InvalidAtom,
     LimitExceeded(LimitKind),
+    /// A keyword option that is not in the allowed/flag set.
+    UnknownOption,
+    /// A duplicate keyword option or flag.
+    DuplicateOption,
+    /// A keyword option that requires a following value node.
+    MissingOptionValue,
+    /// A non-keyword node at a position where an option keyword was expected.
+    OddArguments,
+}
+
+impl ParseErrorCode {
+    /// Stable snake_case diagnostic code. Additive; renaming is a major event.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            ParseErrorCode::UnexpectedEof => "unexpected_eof",
+            ParseErrorCode::UnbalancedParen => "unbalanced_paren",
+            ParseErrorCode::UnterminatedString => "unterminated_string",
+            ParseErrorCode::UnterminatedBlockComment => "unterminated_block_comment",
+            ParseErrorCode::InvalidAtom => "invalid_atom",
+            ParseErrorCode::LimitExceeded(_) => "limit_exceeded",
+            ParseErrorCode::UnknownOption => "unknown_option",
+            ParseErrorCode::DuplicateOption => "duplicate_option",
+            ParseErrorCode::MissingOptionValue => "missing_option_value",
+            ParseErrorCode::OddArguments => "odd_arguments",
+        }
+    }
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

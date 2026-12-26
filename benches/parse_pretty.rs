@@ -1,4 +1,4 @@
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use s_expr_core::{parse, pretty_print};
 
 fn sample_zerotree_like_query() -> &'static str {

@@ -1,32 +1,27 @@
 //! Lossless conversion between the s-expr AST and JSON.
 //!
 //! This is a generic, syntax-independent machine form of the parse tree: a
-//! list is a JSON array, and every atom kind is a single-key tagged object so
-//! no two kinds collide on round-trip. Floats are carried as their canonical
-//! text so non-finite values (`nan`, `inf`, `-inf`) survive. Spans are not
-//! part of the logical AST and are dropped; use [`crate::SourceMap`]-style
+//! paren list is a JSON array, a square list is a single-key `list` object,
+//! a brace list is a single-key `listbrace` object, and every atom kind is a
+//! single-key tagged object so no two kinds collide on round-trip. Floats are
+//! carried as their canonical text so non-finite values (`nan`, `inf`, `-inf`)
+//! survive. Spans are not part of the logical AST and are dropped; use
 //! bookkeeping on the consumer side if spans are needed.
-/// Lossless conversion between the s-expr AST and JSON.
-///
-/// This is a generic, syntax-independent machine form of the parse tree: a
-/// paren list is a JSON array, a square list is a single-key `list` object,
-/// a brace list is a single-key `listbrace` object, and every atom kind is a
-/// single-key tagged object so no two kinds collide on round-trip. Floats are
-/// carried as their canonical text so non-finite values (`nan`, `inf`, `-inf`)
-/// survive. Spans are not part of the logical AST and are dropped; use
-/// bookkeeping on the consumer side if spans are needed.
-///
-/// Mapping:
-/// - `Expr::List(Paren, ch)` → `[child, …]`
-/// - `Expr::List(Square, ch)` → `{"list": [child, …]}`
-/// - `Expr::List(Brace, ch)` → `{"listbrace": [child, …]}`
-/// - `Expr::Atom(AtomKind::Boolean(b))` → `true` / `false`
-/// - `Expr::Atom(AtomKind::Symbol(s))` → `{"sym": s}`
-/// - `Expr::Atom(AtomKind::String(s))` → `{"str": s}`
-/// - `Expr::Atom(AtomKind::Integer(n))` → `{"int": n}`
-/// - `Expr::Atom(AtomKind::Float(f))` → `{"float": "<canonical text>"}`
-/// - `Expr::Atom(AtomKind::Keyword(k))` → `{"kw": k}`
-/// - `Expr::Error(t)` → `{"error": t}`
+//!
+//! Mapping:
+//! - `Expr::List(Paren, ch)` → `[child, …]`
+//! - `Expr::List(Square, ch)` → `{"list": [child, …]}`
+//! - `Expr::List(Brace, ch)` → `{"listbrace": [child, …]}`
+//! - `Expr::Atom(AtomKind::Boolean(b))` → `true` / `false`
+//! - `Expr::Atom(AtomKind::Symbol(s))` → `{"sym": s}`
+//! - `Expr::Atom(AtomKind::String(s))` → `{"str": s}`
+//! - `Expr::Atom(AtomKind::Integer(n))` → `{"int": n}`
+//! - `Expr::Atom(AtomKind::Float(f))` → `{"float": "<canonical text>"}`
+//! - `Expr::Atom(AtomKind::Keyword(k))` → `{"kw": k}`
+//! - `Expr::Atom(AtomKind::Unsigned(n))` → `{"uint": n}`
+//! - `Expr::Atom(AtomKind::Parameter(p))` → `{"param": p}`
+//! - `Expr::Atom(AtomKind::Word(w))` → `{"word": w}`
+//! - `Expr::Error(t)` → `{"error": t}`
 use serde_json::Value;
 
 use crate::ast::{AtomKind, BracketKind, Expr, Node};
@@ -34,8 +29,8 @@ use crate::span::Span;
 
 fn bracket_kind(tag: &str) -> Result<BracketKind, JsonError> {
     match tag {
-        "square" => Ok(BracketKind::Square),
-        "brace" => Ok(BracketKind::Brace),
+        "list" => Ok(BracketKind::Square),
+        "listbrace" => Ok(BracketKind::Brace),
         other => Err(JsonError(format!("unknown bracket kind `{other}`"))),
     }
 }
@@ -45,7 +40,7 @@ fn decode_bracket_children(val: &Value, tag: &str) -> Result<Expr, JsonError> {
     let kind = bracket_kind(tag)?;
     let items = val
         .as_array()
-        .ok_or_else(|| JsonError("tagged `list` value must be an array".into()))?;
+        .ok_or_else(|| JsonError(format!("tagged `{tag}` value must be an array")))?;
     let mut children = Vec::with_capacity(items.len());
     for item in items {
         children.push(value_to_node(item, Span::default())?);
@@ -111,6 +106,9 @@ pub fn expr_to_value(e: &Expr) -> Value {
         Expr::Atom(AtomKind::Integer(n)) => obj("int", Value::Number((*n).into())),
         Expr::Atom(AtomKind::Float(f)) => obj("float", Value::String(float_text(*f))),
         Expr::Atom(AtomKind::Keyword(k)) => obj("kw", Value::String(k.clone())),
+        Expr::Atom(AtomKind::Unsigned(n)) => obj("uint", Value::Number((*n).into())),
+        Expr::Atom(AtomKind::Parameter(p)) => obj("param", Value::String(p.clone())),
+        Expr::Atom(AtomKind::Word(w)) => obj("word", Value::String(w.clone())),
         Expr::Error(t) => obj("error", Value::String(t.clone())),
     }
 }
@@ -140,6 +138,14 @@ pub fn value_to_expr(v: &Value) -> Result<Expr, JsonError> {
                 "sym" => Ok(Expr::Atom(AtomKind::Symbol(tag_string(val, "sym")?))),
                 "str" => Ok(Expr::Atom(AtomKind::String(tag_string(val, "str")?))),
                 "kw" => Ok(Expr::Atom(AtomKind::Keyword(tag_string(val, "kw")?))),
+                "uint" => {
+                    let n = val.as_u64().ok_or_else(|| {
+                        JsonError("tagged `uint` value must be an unsigned integer".into())
+                    })?;
+                    Ok(Expr::Atom(AtomKind::Unsigned(n)))
+                }
+                "param" => Ok(Expr::Atom(AtomKind::Parameter(tag_string(val, "param")?))),
+                "word" => Ok(Expr::Atom(AtomKind::Word(tag_string(val, "word")?))),
                 "int" => {
                     let n = val
                         .as_i64()
@@ -159,8 +165,8 @@ pub fn value_to_expr(v: &Value) -> Result<Expr, JsonError> {
                     Ok(Expr::Atom(AtomKind::Float(f)))
                 }
                 "error" => Ok(Expr::Error(tag_string(val, "error")?)),
-                "list" => decode_bracket_children(val, "square"),
-                "listbrace" => decode_bracket_children(val, "brace"),
+                "list" => decode_bracket_children(val, "list"),
+                "listbrace" => decode_bracket_children(val, "listbrace"),
                 other => Err(JsonError(format!("unknown atom tag `{other}`"))),
             }
         }

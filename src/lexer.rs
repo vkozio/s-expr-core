@@ -1,5 +1,5 @@
 use crate::ast::BracketKind;
-use crate::dialect::{DialectConfig, BLOCK_COMMENT_CLOSE, BLOCK_COMMENT_OPEN};
+use crate::dialect::{BLOCK_COMMENT_CLOSE, BLOCK_COMMENT_OPEN, DialectConfig};
 use crate::error::{ErrorDetails, ParseError, ParseErrorCode};
 use crate::span::{Position, Span};
 use crate::trivia::{Comment, CommentKind};
@@ -10,10 +10,16 @@ pub enum TokenKind {
     Close(BracketKind),
     Symbol(String),
     Integer(i64),
+    /// `<digits>u`, opt-in `uint_suffix`.
+    Unsigned(u64),
     Float(f64),
     String(String),
     Boolean(bool),
     Keyword(String),
+    /// Full text including prefix, opt-in `parameter_prefix`.
+    Parameter(String),
+    /// Exact value word, opt-in `value_words`.
+    Word(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,33 +116,32 @@ impl<'a> Lexer<'a> {
                 }
             }
 
-            if self.dialect.enable_comments {
-                if let Some((_idx, ch)) = self.peek() {
-                    if ch == self.dialect.comment_prefix {
-                        let start = self.pos;
-                        self.bump();
-                        let mut text = String::new();
-                        while let Some((_i, ch)) = self.peek() {
-                            if ch == '\n' {
-                                break;
-                            }
-                            self.bump();
-                            text.push(ch);
-                        }
-                        if text.ends_with('\r') {
-                            text.pop();
-                        }
-                        let end = self.pos;
-                        if self.collect_comments {
-                            self.comments.push(Comment {
-                                kind: CommentKind::Line,
-                                text,
-                                span: Span::new(start, end),
-                            });
-                        }
-                        advanced = true;
+            if self.dialect.enable_comments
+                && let Some((_idx, ch)) = self.peek()
+                && ch == self.dialect.comment_prefix
+            {
+                let start = self.pos;
+                self.bump();
+                let mut text = String::new();
+                while let Some((_i, ch)) = self.peek() {
+                    if ch == '\n' {
+                        break;
                     }
+                    self.bump();
+                    text.push(ch);
                 }
+                if text.ends_with('\r') {
+                    text.pop();
+                }
+                let end = self.pos;
+                if self.collect_comments {
+                    self.comments.push(Comment {
+                        kind: CommentKind::Line,
+                        text,
+                        span: Span::new(start, end),
+                    });
+                }
+                advanced = true;
             }
 
             if self.dialect.enable_block_comments && self.starts_with(BLOCK_COMMENT_OPEN) {
@@ -323,35 +328,8 @@ impl<'a> Lexer<'a> {
 
         let span = self.span_from(start_pos);
 
-        // classify atom
-        if self.dialect.enable_booleans && (buf == "true" || buf == "false") {
-            return Ok(Some(Token {
-                kind: TokenKind::Boolean(buf == "true"),
-                span,
-            }));
-        }
-
-        if self.dialect.enable_keywords && buf.starts_with(':') && buf.len() > 1 {
-            return Ok(Some(Token {
-                kind: TokenKind::Keyword(buf[1..].to_string()),
-                span,
-            }));
-        }
-
-        if let Some(int_token) = self.try_lex_integer(&buf, span) {
-            return Ok(Some(int_token));
-        }
-
-        if self.dialect.enable_floats {
-            if let Some(float_token) = self.try_lex_float(&buf, span) {
-                return Ok(Some(float_token));
-            }
-        }
-
-        Ok(Some(Token {
-            kind: TokenKind::Symbol(buf),
-            span,
-        }))
+        let kind = classify_atom(&buf, self.dialect);
+        Ok(Some(Token { kind, span }))
     }
 
     /// Whether `ch` acts as a list delimiter under this dialect.
@@ -363,58 +341,129 @@ impl<'a> Lexer<'a> {
             None => false,
         }
     }
-    fn try_lex_integer(&self, text: &str, span: Span) -> Option<Token> {
-        let mut chars = text.chars();
-        if let Some(first) = chars.next() {
-            if first == '-' {
-                if chars.clone().all(|c| c.is_ascii_digit()) {
-                    if let Ok(value) = text.parse::<i64>() {
-                        return Some(Token {
-                            kind: TokenKind::Integer(value),
-                            span,
-                        });
-                    }
-                }
-            } else if first.is_ascii_digit() && chars.all(|c| c.is_ascii_digit()) {
-                if let Ok(value) = text.parse::<i64>() {
-                    return Some(Token {
-                        kind: TokenKind::Integer(value),
-                        span,
-                    });
-                }
-            }
-        }
-        None
-    }
+}
 
-    fn try_lex_float(&self, text: &str, span: Span) -> Option<Token> {
-        let mut chars = text.chars();
-        let first = chars.next()?;
-        let starts_with_digit = match first {
-            '-' => chars.next()?.is_ascii_digit(),
-            c => c.is_ascii_digit(),
-        };
-        if !starts_with_digit {
-            return None;
-        }
-        // A float must contain a decimal point or an exponent; otherwise it is an integer
-        // or a plain symbol (e.g. `nan`, `inf`).
-        if !text.contains('.') && !text.contains('e') && !text.contains('E') {
-            return None;
-        }
-        // Overflow (`1e999` -> inf) stays a symbol: a Float atom is always finite.
-        if let Ok(value) = text.parse::<f64>().map_err(|_| ()).and_then(|v| {
-            if v.is_finite() {
-                Ok(v)
-            } else {
-                Err(())
-            }
-        }) {
-            return Some(Token {
-                kind: TokenKind::Float(value),
-                span,
-            });
-        }
-        None
+fn try_lex_unsigned(text: &str) -> Option<u64> {
+    let digits = text.strip_suffix('u')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    digits.parse::<u64>().ok()
+}
+
+fn try_lex_radix(text: &str) -> Option<i64> {
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text),
+    };
+    let (digits, radix) = if let Some(d) = rest.strip_prefix("0x") {
+        (d, 16)
+    } else {
+        let d = rest.strip_prefix("0b")?;
+        (d, 2)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let magnitude = u64::from_str_radix(digits, radix).ok()?;
+    if neg {
+        if magnitude == (i64::MAX as u64) + 1 {
+            return Some(i64::MIN);
+        }
+        i64::try_from(magnitude).ok().and_then(|m| m.checked_neg())
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+fn try_lex_integer(text: &str) -> Option<i64> {
+    let mut chars = text.chars();
+    if let Some(first) = chars.next() {
+        if first == '-' {
+            if chars.clone().all(|c| c.is_ascii_digit()) {
+                return text.parse::<i64>().ok();
+            }
+        } else if first.is_ascii_digit() && chars.all(|c| c.is_ascii_digit()) {
+            return text.parse::<i64>().ok();
+        }
+    }
+    None
+}
+
+fn try_lex_float(text: &str) -> Option<f64> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let starts_with_digit = match first {
+        '-' => chars.next()?.is_ascii_digit(),
+        c => c.is_ascii_digit(),
+    };
+    if !starts_with_digit {
+        return None;
+    }
+    // A float must contain a decimal point or an exponent; otherwise it is an integer
+    // or a plain symbol.
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        return None;
+    }
+    // Finite floats only; non-finite words are gated by `float_words`.
+    text.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Classify atom text for both the strict lexer and the recovering scanner.
+///
+/// Fixed order: boolean → keyword → unsigned → radix → float words →
+/// parameter → value word → integer → float → symbol.
+/// Overflowing or unclassifiable text falls through to `Symbol`, never an error.
+pub(crate) fn classify_atom(text: &str, dialect: &DialectConfig) -> TokenKind {
+    if dialect.enable_booleans && (text == "true" || text == "false") {
+        return TokenKind::Boolean(text == "true");
+    }
+    if dialect.enable_keywords && text.starts_with(':') && text.len() > 1 {
+        return TokenKind::Keyword(text[1..].to_string());
+    }
+    if dialect.uint_suffix
+        && let Some(n) = try_lex_unsigned(text)
+    {
+        return TokenKind::Unsigned(n);
+    }
+    if dialect.radix_integers
+        && let Some(n) = try_lex_radix(text)
+    {
+        return TokenKind::Integer(n);
+    }
+    // `float_words` is an independent opt-in mode: it recognizes non-finite
+    // words as floats even when `enable_floats` is false, because enabling the
+    // word set is itself the consumer's explicit decision to accept them.
+    if dialect.float_words {
+        match text {
+            "nan" => return TokenKind::Float(f64::NAN),
+            "inf" => return TokenKind::Float(f64::INFINITY),
+            "-inf" => return TokenKind::Float(f64::NEG_INFINITY),
+            _ => {}
+        }
+    }
+    // A configured prefix shadows every later classification for matching
+    // text: because parameter runs before integer/float/value-word stages,
+    // choosing a prefix that is also a numeric sign (e.g. '-') turns negative
+    // numbers and `-inf` into parameters. A prefix of ':' is shadowed by the
+    // earlier keyword stage. Consumers must choose a prefix that does not
+    // collide with the spellings they still want classified as numbers.
+    if let Some(prefix) = dialect.parameter_prefix
+        && let Some(rest) = text.strip_prefix(prefix)
+        && !rest.is_empty()
+    {
+        return TokenKind::Parameter(text.to_string());
+    }
+    if dialect.value_words.contains(&text) {
+        return TokenKind::Word(text.to_string());
+    }
+    if let Some(n) = try_lex_integer(text) {
+        return TokenKind::Integer(n);
+    }
+    if dialect.enable_floats
+        && let Some(f) = try_lex_float(text)
+    {
+        return TokenKind::Float(f);
+    }
+    TokenKind::Symbol(text.to_string())
 }

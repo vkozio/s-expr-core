@@ -1,5 +1,5 @@
 use s_expr_core::{
-    parse_recovering, parse_with_trivia, AtomKind, DialectConfig, Expr, Node, ParseErrorCode,
+    AtomKind, DialectConfig, Expr, Node, ParseErrorCode, parse_recovering, parse_with_trivia,
 };
 
 fn check_spans(nodes: &[Node], errors: &[s_expr_core::ParseError], len: u32) {
@@ -52,10 +52,11 @@ fn unclosed_lists_nested() {
     let src = "(a (b c";
     let rec = parse_recovering(src, &DialectConfig::default());
     assert_eq!(rec.errors.len(), 2);
-    assert!(rec
-        .errors
-        .iter()
-        .all(|e| e.code == ParseErrorCode::UnbalancedParen));
+    assert!(
+        rec.errors
+            .iter()
+            .all(|e| e.code == ParseErrorCode::UnbalancedParen)
+    );
     // errors reported in source order: '(' at 0, then '(' at 3
     assert_eq!(rec.errors[0].span.start.byte, 0);
     assert_eq!(rec.errors[1].span.start.byte, 3);
@@ -108,10 +109,11 @@ fn bad_atom_becomes_error_node() {
         Expr::Error(raw) => assert_eq!(raw, "\"a\\q"),
         _ => panic!("expected error node"),
     }
-    assert!(rec
-        .errors
-        .iter()
-        .any(|e| e.code == ParseErrorCode::InvalidAtom));
+    assert!(
+        rec.errors
+            .iter()
+            .any(|e| e.code == ParseErrorCode::InvalidAtom)
+    );
     check_spans(&rec.nodes, &rec.errors, src.len() as u32);
 }
 
@@ -133,10 +135,11 @@ fn depth_limit_hit_replaces_subtree_with_error_node() {
         }
         _ => panic!("expected root list"),
     }
-    assert!(rec
-        .errors
-        .iter()
-        .any(|e| matches!(&e.code, ParseErrorCode::LimitExceeded(_))));
+    assert!(
+        rec.errors
+            .iter()
+            .any(|e| matches!(&e.code, ParseErrorCode::LimitExceeded(_)))
+    );
     check_spans(&rec.nodes, &rec.errors, src.len() as u32);
 }
 

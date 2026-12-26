@@ -1,4 +1,4 @@
-use s_expr_core::{parse_with_dialect, DialectConfig, Limits, ParseErrorCode};
+use s_expr_core::{DialectConfig, Limits, ParseErrorCode, parse_with_dialect};
 
 #[test]
 fn enforces_maximum_nesting_depth() {

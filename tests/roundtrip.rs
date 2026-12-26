@@ -1,4 +1,4 @@
-use s_expr_core::{parse, pretty_print, AtomKind, Expr, Node};
+use s_expr_core::{AtomKind, Expr, Node, parse, pretty_print};
 
 #[derive(Debug, Clone, PartialEq)]
 enum LogicalExpr {

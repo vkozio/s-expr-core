@@ -1,7 +1,6 @@
 # s-expr-core
 
-Small Rust library for parsing, normalizing, and pretty-printing S-expressions with
-spans and structured errors. For query engines, compilers, and S-expression tooling.
+Small Rust library for parsing, normalizing, and pretty-printing S-expressions with spans and structured errors. For query engines, compilers, and S-expression tooling.
 
 ## Usage
 
@@ -21,24 +20,37 @@ s-expr-core = "0.1"
 
 ## **API:**
 
-Types `Span`, `Position`, `AtomKind`, `BracketKind`, `Expr`, `Node`, `DialectConfig`, `Limits`,
-`ParseError`, `ParseErrorCode`, `ErrorDetails`.
+Types `Span`, `Position`, `AtomKind`, `BracketKind`, `Expr`, `Node`, `DialectConfig`, `Limits`, `ParseError`, `ParseErrorCode`, `ErrorDetails`, `Slots`, `Classes`, `OrderingRules`, `LangTables`, `FormatConfig`, `LineEnding`.
 
-Functions: `parse`, `parse_with_dialect`, `parse_with_limit`, `pretty_print`, `node_at`.
+Functions: `parse`, `parse_with_dialect`, `parse_with_limit`, `parse_with_trivia`, `parse_recovering`, `pretty_print`, `pretty_print_with_comments`, `node_at`, `atom_at`, `in_string_at`, `format_lossless`, `format_lossless_with`, `escape_string`.
 
 Iterators: `ExprIter`, `AtomIter`.
 
-Helpers: `LineIndex`.
+Helpers: `LineIndex`, `Recovered`.
 
 See [CONTRACT.md](CONTRACT.md) for the full contract and grammar.
 
-**Bracket lists.** A list node stores a `BracketKind` (`Paren`, `Square`, `Brace`).
-The printer emits the matching delimiters. The default dialect accepts only `(...)`.
-It lexes `[`, `]`, `{`, `}` as ordinary symbol text. That matches v0.4.1 behavior.
-Set `DialectConfig::enable_square_brackets` or `enable_brace_brackets` to parse
-`[...]` or `{...}` as lists. The two kinds are independent. A mismatched closer
-fails with `UnbalancedParen`. The error names the expected closer and the found
-character. Consumers assign meaning to each kind. The core assigns none.
+**Dialect atom modes (0.6.0, all default-off).** `DialectConfig` gains opt-in classification that never changes the default dialect or its grammar:
+
+- `uint_suffix` — `<digits>u` becomes `AtomKind::Unsigned(u64)`; overflow or a sign falls through to `Symbol`.
+- `radix_integers` — `-?(0x…|0b…)` becomes `AtomKind::Integer`; `-0x8000…0000` is `i64::MIN`; other overflow falls through to `Symbol`.
+- `float_words` — `nan`, `inf`, `-inf` become `AtomKind::Float`.
+- `parameter_prefix` — `Option<char>`; `<prefix>name` becomes `AtomKind::Parameter(String)` storing the full text including the prefix.
+- `value_words` — `&'static [&'static str]`; exact symbol text becomes `AtomKind::Word(String)`. This static table is skipped under serde.
+
+Classification order is fixed: string → boolean → keyword → unsigned → radix → float words → parameter → value word → integer → float → symbol. The strict lexer and the recovering scanner share one classifier, so both classify identically. The lexer never errors on atom text; unclassifiable or overflowing text is a `Symbol`.
+
+`Node` gains `as_unsigned`, `as_parameter`, `as_word`, plus fallible `expect_symbol`, `expect_keyword`, `expect_string`, `expect_integer` that return `ParseError` with code `InvalidAtom` and the node span.
+
+**Slots.** `Slots::of(node)` and `Slots::suffix(node, from)` give a non-owning view over list children. Methods: `len`, `is_empty`, `get`, `positional`, `has`, `named`, and `options(allowed, flags)`. `options` scans `:keyword value` pairs and bare flags with one policy, returning `UnknownOption`, `DuplicateOption` (also for a repeated flag), `MissingOptionValue`, or `OddArguments`, each with the relevant keyword node span. A flag entry's value is the keyword node itself.
+
+**Cursor.** `atom_at(nodes, byte)` returns the innermost atom or `Expr::Error` leaf containing the byte (end-inclusive); `in_string_at(nodes, byte)` reports whether the byte is inside a string atom. `LineIndex` is the only byte ↔ (line, UTF-16 col) conversion; `offset` clamps instead of wrapping.
+
+**Diagnostic codes.** `ParseErrorCode::name()` returns a stable snake_case string for every variant: `unexpected_eof`, `unbalanced_paren`, `unterminated_string`, `unterminated_block_comment`, `invalid_atom`, `limit_exceeded`, `unknown_option`, `duplicate_option`, `missing_option_value`, `odd_arguments`. Codes are additive; renaming is a major event.
+
+**Lossless formatter.** `format_lossless_with(source, dialect, config, tables)` recovers the parse, preserves comments and `Expr::Error` source text by default, and applies consumer keyword classes (`Classes`), per-head option ordering and import sorting (`OrderingRules`), plus data-driven layout hints (`LangTables::force_break_heads`, `tight_groups`). The generic core carries no language vocabulary: flags, variadic options, pair-list keywords, forced-break heads, tight blank-line groups and option order are all consumer data. When options are reordered, interleaved comments are re-attached to their option by source span and move with it; reordering is not skipped because a comment is present. Lists render flat when they fit `FormatConfig::max_width` and break onto indented lines otherwise; `indent_width`, `final_newline`, `trim_trailing_whitespace`, `collapse_blank_lines`, `trim_file_blank_lines`, `tight_adjacent_groups` and `line_ending` are all honored. Line-ending conversion (`LineEnding::CrLf`) is an explicit opt-in because it can also rewrite multi-line string/comment/error spans. Set `FormatConfig::strict_errors = true` to get `None` when the recovered tree has any error; the default is lossless. `format_lossless(source)` uses the default dialect, config, and empty tables.
+
+**Bracket lists.** A list node stores a `BracketKind` (`Paren`, `Square`, `Brace`). The printer emits the matching delimiters. The default dialect accepts only `(...)`. It lexes `[`, `]`, `{`, `}` as ordinary symbol text. That matches v0.4.1 behavior. Set `DialectConfig::enable_square_brackets` or `enable_brace_brackets` to parse `[...]` or `{...}` as lists. The two kinds are independent. A mismatched closer fails with `UnbalancedParen`. The error names the expected closer and the found character. Consumers assign meaning to each kind. The core assigns none.
 
 ```rust
 let mut dialect = s_expr_core::DialectConfig::default();
@@ -49,12 +61,14 @@ assert_eq!(s_expr_core::pretty_print(&nodes), "(a [b] {c})");
 assert_eq!(nodes[0].as_list().unwrap()[1].kind(), Some(s_expr_core::BracketKind::Square));
 ```
 
-**Changelog:** v0.5.0 adds `BracketKind` and the two opt-in bracket flags above.
-`Expr::List` changes from `List(Vec<Node>)` to `List(BracketKind, Vec<Node>)`.
-Update direct constructors and matches. Use `Node::list` for paren lists and
-`Node::list_with` for other kinds. v0.2.0 adds the `AtomKind::Float` atom (lexed from literals like `1.5`,
-`-0.25`, `1e9`, `2.5E-3`; gated by `DialectConfig::enable_floats`, default on), plus
-`node_at` and `LineIndex`.
+**Changelog:** v0.6.0 adds the opt-in dialect atom modes (`Unsigned`, `Parameter`, `Word`), shared lexer/recover classification, `Slots`, cursor `atom_at`/`in_string_at`, `ParseErrorCode::name()` plus the four slot error variants, fallible `Node::expect_*` accessors, and the table-driven lossless formatter. Breaking/upgrade notes:
+
+- `AtomKind` gains `Unsigned`, `Parameter`, `Word`; exhaustive matches need new arms.
+- `ParseErrorCode` gains `UnknownOption`, `DuplicateOption`, `MissingOptionValue`, `OddArguments`. It is not `#[non_exhaustive]`, so exhaustive matches over `ParseErrorCode` also need arms (or a wildcard).
+- The crate moves to Rust edition 2024; the minimum supported Rust version is 1.85.
+- Canonical printing of a hand-built non-finite float atom uses the words `nan`/`inf`/`-inf` (previously `NaN` for `f64::NAN`). Parsed output is unchanged; this only affects the printer's spelling of those values.
+
+v0.5.0 adds `BracketKind` and the two opt-in bracket flags above. `Expr::List` changes from `List(Vec<Node>)` to `List(BracketKind, Vec<Node>)`. Update direct constructors and matches. Use `Node::list` for paren lists and `Node::list_with` for other kinds. v0.2.0 adds the `AtomKind::Float` atom (lexed from literals like `1.5`, `-0.25`, `1e9`, `2.5E-3`; gated by `DialectConfig::enable_floats`, default on), plus `node_at` and `LineIndex`.
 
 ## Example
 
@@ -72,22 +86,16 @@ for atom in ExprIter::new(&nodes).flat_map(|n| match &n.expr {
 }
 ```
 
-Errors: `ParseError` has `code` (`ParseErrorCode`), `message`, `span`, and optional
-`details`. Handle `UnbalancedParen`, `UnterminatedString`, `InvalidAtom`,
-`LimitExceeded(_)`, `UnexpectedEof`.
+Errors: `ParseError` has `code` (`ParseErrorCode`), `message`, `span`, and optional `details`. Handle `UnbalancedParen`, `UnterminatedString`, `InvalidAtom`, `LimitExceeded(_)`, `UnexpectedEof`.
 
 ## Development
 
-- **Check:** `cargo fmt --all` then
-  `cargo clippy --all-targets --all-features -- -D warnings` then `cargo test --all`
-- **Coverage:** `cargo install cargo-llvm-cov` then
-  `cargo llvm-cov --all-features --workspace` (CI: soft 75% threshold)
-- **Fuzz:** `cargo fuzz run fuzz_parse_never_panics`, `cargo fuzz run fuzz_roundtrip`
-  (targets in `fuzz/`)
+- **Check:** `cargo fmt --all` then `cargo clippy --all-targets --all-features -- -D warnings` then `cargo test --all`
+- **Coverage:** `cargo install cargo-llvm-cov` then `cargo llvm-cov --all-features --workspace` (CI: soft 75% threshold)
+- **Fuzz:** `cargo fuzz run fuzz_parse_never_panics`, `cargo fuzz run fuzz_roundtrip` (targets in `fuzz/`)
 - **Bench:** `cargo bench --bench parse_pretty`
 
-Optional npm scripts (from repo root): `check:rust`, `cov:rust`, `bench:rust` — see
-`package.json`.
+Optional npm scripts (from repo root): `check:rust`, `cov:rust`, `bench:rust` — see `package.json`.
 
 ## License
 

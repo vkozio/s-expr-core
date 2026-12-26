@@ -1,4 +1,4 @@
-use s_expr_core::{parse, ParseError, ParseErrorCode, Position, Span};
+use s_expr_core::{ParseError, ParseErrorCode, Position, Span, parse};
 
 #[test]
 fn unexpected_eof_error_variant_is_constructible() {
@@ -32,9 +32,11 @@ fn reports_invalid_string_escape_with_details() {
     let err = parse("(\"foo\\q\")").expect_err("parse should fail on invalid escape");
     assert!(matches!(err.code, ParseErrorCode::InvalidAtom));
     let details = err.details.expect("expected error details");
-    assert!(details
-        .expected
-        .iter()
-        .any(|s| s == "valid escape sequence"));
+    assert!(
+        details
+            .expected
+            .iter()
+            .any(|s| s == "valid escape sequence")
+    );
     assert_eq!(details.found.as_deref(), Some("q"));
 }

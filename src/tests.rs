@@ -1,5 +1,5 @@
 use crate::error::ParseErrorCode;
-use crate::{parse, pretty_print, AtomKind, BracketKind, DialectConfig, Expr, Limits, Node};
+use crate::{AtomKind, BracketKind, DialectConfig, Expr, Limits, Node, parse, pretty_print};
 
 #[test]
 fn parses_simple_list_with_spans() {
@@ -96,10 +96,12 @@ fn detects_invalid_string_escape_with_details() {
     let err = parse("(\"foo\\q\")").expect_err("should fail");
     assert!(matches!(err.code, ParseErrorCode::InvalidAtom));
     let details = err.details.expect("expected error details");
-    assert!(details
-        .expected
-        .iter()
-        .any(|s| s == "valid escape sequence"));
+    assert!(
+        details
+            .expected
+            .iter()
+            .any(|s| s == "valid escape sequence")
+    );
     assert_eq!(details.found.as_deref(), Some("q"));
 }
 

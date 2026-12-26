@@ -1,6 +1,6 @@
 use s_expr_core::{
-    node_at, parse, parse_with_dialect, pretty_print, AtomKind, DialectConfig, Expr, LineIndex,
-    Node,
+    AtomKind, DialectConfig, Expr, LineIndex, Node, node_at, parse, parse_with_dialect,
+    pretty_print,
 };
 
 fn atom_kinds(nodes: &[Node]) -> Vec<AtomKind> {

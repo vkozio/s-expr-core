@@ -1,6 +1,6 @@
 use s_expr_core::{
-    parse_with_trivia, pretty_print, pretty_print_with_comments, Comment, DialectConfig, Expr,
-    Node, Position, Span,
+    Comment, DialectConfig, Expr, Node, Position, Span, parse_with_trivia, pretty_print,
+    pretty_print_with_comments,
 };
 
 fn strip(node: &Node) -> Node {

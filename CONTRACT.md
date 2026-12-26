@@ -147,6 +147,22 @@ A dialect MAY enable square-bracket lists `[...]` and brace lists `{...}` indepe
 - `[` and `{` inside strings and comments stay literal text.
 - With a kind disabled, its delimiter characters stay ordinary symbol text. The accepted language under the default dialect MUST NOT change.
 
+## 4.4 Optional dialect atom modes
+
+A dialect MAY enable additional atom classification modes. Every mode listed here is OPTIONAL and MUST be disabled (or empty, for tables) in the default dialect. When all modes are off, the accepted language and the atom categories of section 4.1 are unchanged.
+
+The opt-in modes are:
+
+- Unsigned suffix: `<digits>u` classifies as an unsigned integer atom. Overflow beyond `u64` or a leading sign MUST fall through to `Symbol`; the lexer MUST NOT error.
+- Radix integers: `-?(0x<hex>|0b<bin>)` classifies as an integer atom. A negative magnitude equal to `2^63` yields the signed minimum value; any other overflow MUST fall through to `Symbol`.
+- Float words: the exact texts `nan`, `inf`, `-inf` classify as float atoms (non-finite values).
+- Parameter prefix: a single configurable character prefix; `<prefix><name>` classifies as a parameter atom storing the full text including the prefix. With no prefix configured (`None`) this mode is off.
+- Value words: a consumer-supplied static table of exact symbol texts; a match classifies as a word atom. The default table is empty.
+
+When more than one mode could match, classification MUST follow this fixed order: string, boolean, keyword, unsigned suffix, radix integer, float word, parameter, value word, integer, float, symbol. The strict parser and the recovering parser MUST classify the same atom text identically (they share one classifier). Pretty printing MUST emit a canonical spelling for each atom kind that round-trips under the same dialect.
+
+These modes add atom kinds and diagnostic codes; they do not renumber or alter the default grammar of section 4.2.
+
 # 5. Data Model
 
 ## 5.1 Logical types

@@ -1,7 +1,7 @@
 use crate::ast::{AtomKind, BracketKind, Expr, Node};
-use crate::dialect::{DialectConfig, BLOCK_COMMENT_CLOSE, BLOCK_COMMENT_OPEN};
+use crate::dialect::{BLOCK_COMMENT_CLOSE, BLOCK_COMMENT_OPEN, DialectConfig};
 use crate::error::{ErrorDetails, LimitKind, ParseError, ParseErrorCode};
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{Token, TokenKind, classify_atom};
 use crate::span::{Position, Span};
 use crate::trivia::{Comment, CommentKind};
 
@@ -74,10 +74,13 @@ fn atom_kind(kind: &TokenKind) -> AtomKind {
     match kind {
         TokenKind::Symbol(s) => AtomKind::Symbol(s.clone()),
         TokenKind::Integer(v) => AtomKind::Integer(*v),
+        TokenKind::Unsigned(n) => AtomKind::Unsigned(*n),
         TokenKind::Float(f) => AtomKind::Float(*f),
         TokenKind::String(s) => AtomKind::String(s.clone()),
         TokenKind::Boolean(b) => AtomKind::Boolean(*b),
         TokenKind::Keyword(k) => AtomKind::Keyword(k.clone()),
+        TokenKind::Parameter(p) => AtomKind::Parameter(p.clone()),
+        TokenKind::Word(w) => AtomKind::Word(w.clone()),
         TokenKind::Open(_) | TokenKind::Close(_) => unreachable!("delimiter token passed as atom"),
     }
 }
@@ -118,23 +121,23 @@ impl<'a> ParserCtx<'a> {
             ScanItem::Token(tok) => match tok.kind {
                 TokenKind::Open(kind) => {
                     let depth = self.stack.len() + 1;
-                    if let Some(max) = self.dialect.limits.max_depth {
-                        if depth > max {
-                            self.errors.push(limit_error(
-                                LimitKind::Depth,
-                                format!("Maximum list nesting depth {} exceeded", max),
-                                tok.span,
-                            ));
-                            let (raw, end_pos, next_i) =
-                                skip_group(self.input, items, tok.span, i + 1, eof);
-                            let span = Span::new(tok.span.start, end_pos);
-                            let node = Node {
-                                expr: Expr::Error(raw),
-                                span,
-                            };
-                            self.place_node(node);
-                            return (next_i, false);
-                        }
+                    if let Some(max) = self.dialect.limits.max_depth
+                        && depth > max
+                    {
+                        self.errors.push(limit_error(
+                            LimitKind::Depth,
+                            format!("Maximum list nesting depth {} exceeded", max),
+                            tok.span,
+                        ));
+                        let (raw, end_pos, next_i) =
+                            skip_group(self.input, items, tok.span, i + 1, eof);
+                        let span = Span::new(tok.span.start, end_pos);
+                        let node = Node {
+                            expr: Expr::Error(raw),
+                            span,
+                        };
+                        self.place_node(node);
+                        return (next_i, false);
                     }
                     self.stack.push(Frame {
                         kind,
@@ -200,19 +203,19 @@ impl<'a> ParserCtx<'a> {
     }
 
     fn place_node(&mut self, mut node: Node) {
-        if let Some(max) = self.dialect.limits.max_nodes {
-            if self.total_nodes + 1 > max {
-                let raw = self.raw(node.span);
-                self.errors.push(limit_error(
-                    LimitKind::NodeCount,
-                    format!("Maximum node count {} exceeded", max),
-                    node.span,
-                ));
-                node = Node {
-                    expr: Expr::Error(raw),
-                    span: node.span,
-                };
-            }
+        if let Some(max) = self.dialect.limits.max_nodes
+            && self.total_nodes + 1 > max
+        {
+            let raw = self.raw(node.span);
+            self.errors.push(limit_error(
+                LimitKind::NodeCount,
+                format!("Maximum node count {} exceeded", max),
+                node.span,
+            ));
+            node = Node {
+                expr: Expr::Error(raw),
+                span: node.span,
+            };
         }
 
         let list_limit_violation = match self.dialect.limits.max_list_length {
@@ -321,31 +324,30 @@ impl<'a> Scanner<'a> {
                 }
             }
 
-            if self.dialect.enable_comments {
-                if let Some((_, ch)) = self.peek() {
-                    if ch == self.dialect.comment_prefix {
-                        let start = self.pos;
-                        self.bump();
-                        let mut text = String::new();
-                        while let Some((_, ch)) = self.peek() {
-                            if ch == '\n' {
-                                break;
-                            }
-                            self.bump();
-                            text.push(ch);
-                        }
-                        if text.ends_with('\r') {
-                            text.pop();
-                        }
-                        let end = self.pos;
-                        comments.push(Comment {
-                            kind: CommentKind::Line,
-                            text,
-                            span: Span::new(start, end),
-                        });
-                        advanced = true;
+            if self.dialect.enable_comments
+                && let Some((_, ch)) = self.peek()
+                && ch == self.dialect.comment_prefix
+            {
+                let start = self.pos;
+                self.bump();
+                let mut text = String::new();
+                while let Some((_, ch)) = self.peek() {
+                    if ch == '\n' {
+                        break;
                     }
+                    self.bump();
+                    text.push(ch);
                 }
+                if text.ends_with('\r') {
+                    text.pop();
+                }
+                let end = self.pos;
+                comments.push(Comment {
+                    kind: CommentKind::Line,
+                    text,
+                    span: Span::new(start, end),
+                });
+                advanced = true;
             }
 
             if self.dialect.enable_block_comments && self.starts_with(BLOCK_COMMENT_OPEN) {
@@ -551,21 +553,7 @@ impl<'a> Scanner<'a> {
             return;
         }
 
-        let kind = if self.dialect.enable_booleans && (buf == "true" || buf == "false") {
-            TokenKind::Boolean(buf == "true")
-        } else if self.dialect.enable_keywords && buf.starts_with(':') && buf.len() > 1 {
-            TokenKind::Keyword(buf[1..].to_string())
-        } else if let Some(kind) = try_lex_integer(&buf) {
-            kind
-        } else if self.dialect.enable_floats {
-            if let Some(kind) = try_lex_float(&buf) {
-                kind
-            } else {
-                TokenKind::Symbol(buf)
-            }
-        } else {
-            TokenKind::Symbol(buf)
-        };
+        let kind = classify_atom(&buf, self.dialect);
         items.push(ScanItem::Token(Token { kind, span }));
     }
 
@@ -578,53 +566,6 @@ impl<'a> Scanner<'a> {
             None => false,
         }
     }
-}
-
-fn try_lex_integer(text: &str) -> Option<TokenKind> {
-    let mut chars = text.chars();
-    if let Some(first) = chars.next() {
-        if first == '-' {
-            if chars.clone().all(|c| c.is_ascii_digit()) {
-                if let Ok(value) = text.parse::<i64>() {
-                    return Some(TokenKind::Integer(value));
-                }
-            }
-        } else if first.is_ascii_digit() && chars.all(|c| c.is_ascii_digit()) {
-            if let Ok(value) = text.parse::<i64>() {
-                return Some(TokenKind::Integer(value));
-            }
-        }
-    }
-    None
-}
-
-fn try_lex_float(text: &str) -> Option<TokenKind> {
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    let starts_with_digit = match first {
-        '-' => chars.next()?.is_ascii_digit(),
-        c => c.is_ascii_digit(),
-    };
-    if !starts_with_digit {
-        return None;
-    }
-    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
-        return None;
-    }
-    if let Ok(v) =
-        text.parse::<f64>().map_err(|_| ()).and_then(
-            |v| {
-                if v.is_finite() {
-                    Ok(v)
-                } else {
-                    Err(())
-                }
-            },
-        )
-    {
-        return Some(TokenKind::Float(v));
-    }
-    None
 }
 
 /// Skip the balanced group opened at `open`, returning its raw text, the position just

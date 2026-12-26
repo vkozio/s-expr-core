@@ -88,7 +88,7 @@ fn handle_token(
                 .ok_or_else(|| limit_overflow_error(LimitKind::NodeCount, span))?;
             enforce_node_limit(*total_nodes, limits, span)?;
 
-            if let Some((_, ref mut parent_children, _)) = stack.last_mut() {
+            if let Some((_, parent_children, _)) = stack.last_mut() {
                 enforce_list_length_limit(parent_children.len() + 1, limits, span)?;
                 parent_children.push(node);
             } else {
@@ -105,6 +105,30 @@ fn handle_token(
         )?,
         TokenKind::Integer(i) => push_atom(
             AtomKind::Integer(i),
+            token.span,
+            roots,
+            stack,
+            total_nodes,
+            limits,
+        )?,
+        TokenKind::Unsigned(n) => push_atom(
+            AtomKind::Unsigned(n),
+            token.span,
+            roots,
+            stack,
+            total_nodes,
+            limits,
+        )?,
+        TokenKind::Parameter(p) => push_atom(
+            AtomKind::Parameter(p),
+            token.span,
+            roots,
+            stack,
+            total_nodes,
+            limits,
+        )?,
+        TokenKind::Word(w) => push_atom(
+            AtomKind::Word(w),
             token.span,
             roots,
             stack,
@@ -196,7 +220,7 @@ fn push_atom(
         .ok_or_else(|| limit_overflow_error(LimitKind::NodeCount, span))?;
     enforce_node_limit(*total_nodes, limits, span)?;
 
-    if let Some((_, ref mut children, _)) = stack.last_mut() {
+    if let Some((_, children, _)) = stack.last_mut() {
         enforce_list_length_limit(children.len() + 1, limits, span)?;
         children.push(node);
     } else {
@@ -228,27 +252,27 @@ fn enforce_list_length_limit(
     limits: &Limits,
     span: Span,
 ) -> Result<(), ParseError> {
-    if let Some(max_len) = limits.max_list_length {
-        if list_len_after_push > max_len {
-            return Err(limit_error(
-                LimitKind::ListLength,
-                format!("Maximum list length {} exceeded", max_len),
-                span,
-            ));
-        }
+    if let Some(max_len) = limits.max_list_length
+        && list_len_after_push > max_len
+    {
+        return Err(limit_error(
+            LimitKind::ListLength,
+            format!("Maximum list length {} exceeded", max_len),
+            span,
+        ));
     }
     Ok(())
 }
 
 fn enforce_node_limit(total_nodes: usize, limits: &Limits, span: Span) -> Result<(), ParseError> {
-    if let Some(max_nodes) = limits.max_nodes {
-        if total_nodes > max_nodes {
-            return Err(limit_error(
-                LimitKind::NodeCount,
-                format!("Maximum node count {} exceeded", max_nodes),
-                span,
-            ));
-        }
+    if let Some(max_nodes) = limits.max_nodes
+        && total_nodes > max_nodes
+    {
+        return Err(limit_error(
+            LimitKind::NodeCount,
+            format!("Maximum node count {} exceeded", max_nodes),
+            span,
+        ));
     }
     Ok(())
 }
