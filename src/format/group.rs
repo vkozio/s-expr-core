@@ -52,6 +52,21 @@ impl Entry {
     }
 }
 
+/// Default number of leading children that form a list header: the head
+/// symbol plus one optional simple binding/source atom. A keyword or a
+/// compound second child starts the option/body run, so the header is one
+/// token. Empty lists have a zero-length header.
+fn default_header_end(children: &[Node]) -> usize {
+    if children.is_empty() {
+        return 0;
+    }
+    let mut end = 1usize;
+    if children.len() >= 2 && !is_keyword(&children[1]) && children[1].as_list().is_none() {
+        end = 2;
+    }
+    end
+}
+
 /// Group `children[start..]` into entries. `head` is the list's first symbol
 /// and drives write-form/variadic handling and per-head option ordering.
 fn build_entries(lang: &LangTables, head: &str, children: &[Node], start: usize) -> Vec<Entry> {
@@ -192,20 +207,49 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// Build the read-only layout context for a list node.
+    fn layout_ctx<'b>(&self, node: &'b Node, children: &'b [Node]) -> LayoutCtx<'b>
+    where
+        'a: 'b,
+    {
+        let head = first_symbol(node).unwrap_or("");
+        let header_end = default_header_end(children);
+        LayoutCtx {
+            head,
+            node,
+            children,
+            header_end,
+            lang: self.lang,
+            config: self.config,
+        }
+    }
+
     /// Decide whether `node` must break onto multiple lines. This is the
     /// generic, data-driven version of the reference printer's per-language
     /// head rules: breaking comments, consumer forced-break heads, heads with
     /// a configured option order, write forms with a body, a high option
-    /// count, or a forced break in any descendant.
+    /// count, or a forced break in any descendant. A consumer
+    /// [`LayoutHooks::break_decision`] may force a break or force flat; a hard
+    /// width overflow still breaks later in the printer.
     fn must_be_multiline(&self, node: &Node) -> bool {
         let Some(children) = node.as_list() else {
             return false;
         };
+
+        let ctx = self.layout_ctx(node, children);
+        if let Some(hooks) = self.lang.hooks {
+            match hooks.break_decision(&ctx) {
+                BreakRule::ForceMultiLine => return true,
+                BreakRule::ForceFlat => return false,
+                BreakRule::Auto => {}
+            }
+        }
+
         if has_breaking_comment(self.comments, node.span) {
             return true;
         }
 
-        let head = first_symbol(node).unwrap_or("");
+        let head = ctx.head;
 
         if self.lang.is_forced_break_head(head) {
             return true;
@@ -216,7 +260,7 @@ impl<'a> Printer<'a> {
         if self.lang.classes.is_write_form(head) && write_has_body(self.lang, children) {
             return true;
         }
-        if count_keyword_options(children) >= 5 {
+        if count_keyword_options(children) >= DEFAULT_BREAK_THRESHOLD {
             return true;
         }
 
@@ -345,10 +389,20 @@ impl<'a> Printer<'a> {
         // Generic header: the head symbol plus an optional simple
         // binding/source atom (e.g. `relation t`, `query q`). A keyword or a
         // compound second child starts the option/body run, so the header is
-        // just the head.
-        let mut header_end = 1usize;
-        if children.len() >= 2 && !is_keyword(&children[1]) && children[1].as_list().is_none() {
-            header_end = 2;
+        // just the head. A consumer hook may override the header range.
+        let mut header_end = default_header_end(children);
+        let header_ctx = LayoutCtx {
+            head,
+            node,
+            children,
+            header_end,
+            lang: self.lang,
+            config: self.config,
+        };
+        if let Some(hooks) = self.lang.hooks
+            && let Some(range) = hooks.header_range(&header_ctx)
+        {
+            header_end = range.token_count.clamp(1, children.len().max(1));
         }
 
         let header_end_byte = children[header_end - 1].span.end.byte as usize;

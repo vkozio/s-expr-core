@@ -443,6 +443,7 @@ fn kozo_tables() -> LangTables {
         },
         force_break_heads: &["relation"],
         tight_groups: &[],
+        hooks: None,
     }
 }
 
@@ -662,6 +663,108 @@ fn json_round_trips_unsigned_parameter_word() {
             other => panic!("expected atom back, got {other:?}"),
         }
     }
+}
+
+// ---- context layout hooks (ADR 0002) -------------------------------------
+
+use s_expr_core::{BreakRule, HeaderRange, LayoutCtx, LayoutHooks};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Hook driven by test closures so each case supplies only the policy it
+/// exercises. Call counters verify the machine actually invokes the hook.
+struct TestHooks {
+    break_calls: AtomicUsize,
+    header_calls: AtomicUsize,
+    force_break_head: &'static str,
+    force_flat_head: &'static str,
+    header_one_head: &'static str,
+}
+
+impl LayoutHooks for TestHooks {
+    fn break_decision(&self, ctx: &LayoutCtx<'_>) -> BreakRule {
+        self.break_calls.fetch_add(1, Ordering::SeqCst);
+        if ctx.head() == self.force_break_head {
+            BreakRule::ForceMultiLine
+        } else if ctx.head() == self.force_flat_head {
+            BreakRule::ForceFlat
+        } else {
+            BreakRule::Auto
+        }
+    }
+
+    fn header_range(&self, ctx: &LayoutCtx<'_>) -> Option<HeaderRange> {
+        self.header_calls.fetch_add(1, Ordering::SeqCst);
+        if ctx.head() == self.header_one_head {
+            Some(HeaderRange { token_count: 1 })
+        } else {
+            None
+        }
+    }
+}
+
+fn format_with_hooks(src: &str, hooks: &'static TestHooks, width: usize) -> String {
+    let tables = LangTables {
+        hooks: Some(hooks),
+        ..LangTables::default()
+    };
+    let config = FormatConfig {
+        max_width: width,
+        ..FormatConfig::default()
+    };
+    format_lossless_with(src, &DialectConfig::default(), &config, &tables)
+        .expect("format with hooks")
+}
+
+#[test]
+fn hook_force_multi_line_breaks_a_flat_form() {
+    static HOOKS: TestHooks = TestHooks {
+        break_calls: AtomicUsize::new(0),
+        header_calls: AtomicUsize::new(0),
+        force_break_head: "m",
+        force_flat_head: "",
+        header_one_head: "",
+    };
+    // Fits easily on one line with the default width.
+    let out = format_with_hooks("(m :a 1 :b 2)", &HOOKS, 100);
+    assert!(out.contains('\n'), "expected forced break, got: {out}");
+    assert!(HOOKS.break_calls.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn hook_force_flat_keeps_high_option_count_on_one_line() {
+    static HOOKS: TestHooks = TestHooks {
+        break_calls: AtomicUsize::new(0),
+        header_calls: AtomicUsize::new(0),
+        force_break_head: "",
+        force_flat_head: "q",
+        header_one_head: "",
+    };
+    // Five keyword options trigger the generic break threshold; ForceFlat
+    // overrides it while the form still fits the wide config.
+    let src = "(q :a 1 :b 2 :c 3 :d 4 :e 5)";
+    let out = format_with_hooks(src, &HOOKS, 200);
+    let body = out.trim_end_matches('\n');
+    assert_eq!(body, src, "ForceFlat should keep the form on one line");
+}
+
+#[test]
+fn hook_header_range_changes_header_extent() {
+    static HOOKS: TestHooks = TestHooks {
+        break_calls: AtomicUsize::new(0),
+        header_calls: AtomicUsize::new(0),
+        force_break_head: "m",
+        force_flat_head: "",
+        header_one_head: "m",
+    };
+    // Forced multi-line; header_range=1 makes the binding atom `b` print as
+    // the first indented entry instead of staying on the header line.
+    let out = format_with_hooks("(m b :a 1)", &HOOKS, 100);
+    assert!(HOOKS.header_calls.load(Ordering::SeqCst) > 0);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines.iter().any(|l| l.trim_start() == "b"),
+        "binding atom should move to its own indented line: {out}"
+    );
 }
 
 #[cfg(feature = "json")]

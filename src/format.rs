@@ -173,9 +173,119 @@ impl OrderingRules {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Context layout hooks
+// ---------------------------------------------------------------------------
+
+/// The generic keyword-option count at or above which a form breaks onto
+/// multiple lines when no consumer threshold or hook overrides it.
+pub const DEFAULT_BREAK_THRESHOLD: usize = 5;
+
+/// Read-only context for one list node passed to [`LayoutHooks`].
+///
+/// The context borrows the node tree and the active tables. Hooks inspect it
+/// and return layout decisions; they never print, mutate nodes or perform
+/// I/O.
+pub struct LayoutCtx<'a> {
+    /// Head symbol of the list, or `""` when the first child is not a symbol.
+    pub head: &'a str,
+    /// The list node being laid out.
+    pub node: &'a Node,
+    /// Direct children of the list, including the head.
+    pub children: &'a [Node],
+    /// Computed header token range: `children[..header_end]` are the header.
+    pub header_end: usize,
+    /// Active consumer tables.
+    pub lang: &'a LangTables,
+    /// Active formatter config.
+    pub config: &'a FormatConfig,
+}
+
+impl<'a> LayoutCtx<'a> {
+    /// The head symbol of the list.
+    pub fn head(&self) -> &str {
+        self.head
+    }
+
+    /// Direct children of the list.
+    pub fn children(&self) -> &'a [Node] {
+        self.children
+    }
+
+    /// The list node being laid out.
+    pub fn node(&self) -> &'a Node {
+        self.node
+    }
+
+    /// Number of leading children treated as the header.
+    pub fn header_end(&self) -> usize {
+        self.header_end
+    }
+
+    /// Active consumer tables.
+    pub fn lang(&self) -> &'a LangTables {
+        self.lang
+    }
+
+    /// Active formatter config.
+    pub fn config(&self) -> &'a FormatConfig {
+        self.config
+    }
+}
+
+/// Header range override. The default header is the head plus an optional
+/// simple second atom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderRange {
+    /// Number of header tokens, including the head symbol.
+    pub token_count: usize,
+}
+
+/// Multi-line decision for one list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BreakRule {
+    /// Use the generic data-driven decision.
+    #[default]
+    Auto,
+    /// Force the form onto multiple lines.
+    ForceMultiLine,
+    /// Keep the form flat when it fits. A hard width overflow or a breaking
+    /// comment still forces a break, so output stays lossless and readable.
+    ForceFlat,
+}
+
+/// Optional pure layout policy.
+///
+/// Every method has a default that reproduces the generic data-driven
+/// behavior. Consumers implement only the cases they need. Returned values
+/// are decisions or indices, never formatted strings; the printer owns all
+/// text output. Hooks affect layout only and never change parse semantics.
+///
+/// Grouping into flags, keyword/value pairs, variadic runs and pair lists is
+/// data: configure [`Classes`] and [`OrderingRules`]. Hooks cover the two
+/// decisions that static name tables cannot express: header extent and the
+/// flat-versus-break choice.
+pub trait LayoutHooks: Sync {
+    /// Override the header token count for a list. Return `None` to use the
+    /// generic default (head plus one optional simple binding atom).
+    fn header_range(&self, _ctx: &LayoutCtx<'_>) -> Option<HeaderRange> {
+        None
+    }
+
+    /// Override the flat-versus-multi-line decision. Return
+    /// [`BreakRule::Auto`] to use the generic rules.
+    ///
+    /// [`BreakRule::ForceFlat`] is not absolute: a form that does not fit the
+    /// configured width or carries a breaking comment still breaks, so output
+    /// stays lossless and readable.
+    fn break_decision(&self, _ctx: &LayoutCtx<'_>) -> BreakRule {
+        BreakRule::Auto
+    }
+}
+
 /// Consumer-supplied language tables: keyword classes, ordering, and
 /// data-driven layout hints.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LangTables {
     /// Keyword class tables.
     pub classes: Classes,
@@ -190,6 +300,9 @@ pub struct LangTables {
     /// [`FormatConfig::tight_adjacent_groups`] is set. Each inner slice is one
     /// group, e.g. `&[&["module", "import"], &["relation"]]`. Empty by default.
     pub tight_groups: &'static [&'static [&'static str]],
+    /// Optional context hook for layout decisions that static tables cannot
+    /// express. `None` reproduces the generic data-driven behavior.
+    pub hooks: Option<&'static dyn LayoutHooks>,
 }
 
 impl LangTables {
@@ -208,6 +321,7 @@ impl LangTables {
             },
             force_break_heads: &[],
             tight_groups: &[],
+            hooks: None,
         }
     }
 
