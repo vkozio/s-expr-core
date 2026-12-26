@@ -336,16 +336,54 @@ impl<'a> Printer<'a> {
         false
     }
 
-    /// Whether a write form contains a body atom. Uses the consumer hook when
-    /// one is registered so body-head vocabulary stays consumer data;
-    /// otherwise falls back to the generic body-atom set.
+    /// Whether a write form contains a body clause.
+    ///
+    /// Without a hook this is the generic structural detection. With a hook,
+    /// each candidate clause is first offered to the consumer, which may
+    /// force it as body, suppress the generic guess, or leave it generic. The
+    /// option/value and variadic traversal mirrors the generic walker so body
+    /// clauses inside a variadic value are still reached.
     fn write_form_has_body(&self, head: &str, children: &[Node]) -> bool {
         let Some(hooks) = self.lang.hooks else {
             return write_has_body(self.lang, children);
         };
-        children.iter().skip(1).any(|n| {
-            atom_text(n).is_some_and(|text| hooks.is_write_body_atom(head, text) || is_body_atom(n))
-        })
+
+        let classify = |n: &Node| -> bool {
+            let clause_head = first_symbol(n).or_else(|| atom_text(n)).unwrap_or("");
+            match hooks.write_body_clause(head, clause_head) {
+                ClauseBody::Body => true,
+                ClauseBody::NotBody => false,
+                ClauseBody::Generic => is_body_atom(n),
+            }
+        };
+
+        let mut j = 2usize;
+        while j < children.len() {
+            if let Some(kw) = keyword_name(&children[j]) {
+                j += 1;
+                if self.lang.classes.is_flag(kw) {
+                    continue;
+                }
+                if self.lang.classes.is_variadic_option(kw) {
+                    while j < children.len() && !is_keyword(&children[j]) {
+                        if classify(&children[j]) {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                if j < children.len() {
+                    j += 1;
+                }
+            } else {
+                if classify(&children[j]) {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        false
     }
 
     fn render_flat(&self, node: &Node) -> String {

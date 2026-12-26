@@ -23,8 +23,8 @@ pub use crate::ast::{AtomKind, BracketKind, Expr, Node};
 pub use crate::dialect::DialectConfig;
 pub use crate::error::{ErrorDetails, LimitKind, ParseError, ParseErrorCode};
 pub use crate::format::{
-    BreakRule, Classes, FormatConfig, HeaderRange, LangTables, LayoutCtx, LayoutHooks, LineEnding,
-    OrderingRules, ValueBreak, ValueContextRule, format_lossless, format_lossless_with,
+    BreakRule, Classes, ClauseBody, FormatConfig, HeaderRange, LangTables, LayoutCtx, LayoutHooks,
+    LineEnding, OrderingRules, ValueBreak, ValueContextRule, format_lossless, format_lossless_with,
 };
 pub use crate::iter::{AtomIter, ExprIter};
 #[cfg(feature = "json")]

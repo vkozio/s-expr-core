@@ -321,13 +321,29 @@ pub trait LayoutHooks: Sync {
         BreakRule::Auto
     }
 
-    /// Whether `atom_text` is a write-body atom inside a write form of `head`.
-    /// The default returns `false`, so the generic structural body detection
-    /// applies. Consumers override to add their own body-head vocabulary
-    /// without putting names in the crate.
-    fn is_write_body_atom(&self, _head: &str, _atom_text: &str) -> bool {
-        false
+    /// Decide whether a child clause of a write form is a body clause.
+    ///
+    /// `write_head` is the write-form head; `clause_head` is the head symbol
+    /// of a child list (for a bare atom child this is its text). The default
+    /// returns [`ClauseBody::Generic`], which uses the printer's structural
+    /// detection. Return [`ClauseBody::Body`] for consumer body heads and
+    /// [`ClauseBody::NotBody`] for heads that must never count as a body
+    /// (this suppresses the generic structural guess for that clause).
+    fn write_body_clause(&self, _write_head: &str, _clause_head: &str) -> ClauseBody {
+        ClauseBody::Generic
     }
+}
+
+/// Consumer decision for one write-form child clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClauseBody {
+    /// Use the generic structural body detection.
+    #[default]
+    Generic,
+    /// The clause is a body clause; force the write form to break.
+    Body,
+    /// The clause is not a body clause; do not apply the generic guess to it.
+    NotBody,
 }
 
 /// Consumer-supplied language tables: keyword classes, ordering, and

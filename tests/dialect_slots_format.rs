@@ -768,7 +768,7 @@ fn hook_header_range_changes_header_extent() {
 
 // ---- data-driven context rules and thresholds (ADR 0002) -----------------
 
-use s_expr_core::{ValueBreak, ValueContextRule};
+use s_expr_core::{ClauseBody, ValueBreak, ValueContextRule};
 
 fn format_with_tables(src: &str, tables: LangTables, width: usize) -> String {
     let config = FormatConfig {
@@ -849,16 +849,20 @@ fn header_binding_atoms_table_keeps_two_bindings_in_header() {
 
 struct BodyHook;
 impl LayoutHooks for BodyHook {
-    fn is_write_body_atom(&self, _head: &str, text: &str) -> bool {
-        text == "yield"
+    fn write_body_clause(&self, _write_head: &str, clause_head: &str) -> ClauseBody {
+        match clause_head {
+            "yield" => ClauseBody::Body,
+            "plain" => ClauseBody::NotBody,
+            _ => ClauseBody::Generic,
+        }
     }
 }
 
 #[test]
 fn write_body_hook_adds_consumer_body_vocabulary() {
     static HOOK: BodyHook = BodyHook;
-    // `yield` is not generic body structure, but the hook marks it as a body
-    // atom for write forms, so a write form containing it breaks.
+    // `yield` is not generic body structure, but the hook marks its clause as
+    // a body clause for write forms, so the write form breaks.
     let src = "(insert :rows (yield 1))";
     let tables = LangTables {
         classes: Classes {
@@ -871,8 +875,30 @@ fn write_body_hook_adds_consumer_body_vocabulary() {
     };
     let out = format_with_tables(src, tables, 200);
     assert!(
-        out.contains('\n'),
-        "write-body hook should force break: {out}"
+        out.trim_end_matches('\n').contains('\n'),
+        "write-body hook should force an internal break: {out}"
+    );
+}
+
+#[test]
+fn write_body_hook_not_body_suppresses_generic_guess() {
+    static HOOK: BodyHook = BodyHook;
+    // `plain` is explicitly NotBody: the generic structural guess for that
+    // clause must not force a break through the hook.
+    let src = "(insert :rows (plain :a 1))";
+    let tables = LangTables {
+        classes: Classes {
+            write_forms: &["insert"],
+            variadic_options: &["rows"],
+            ..Classes::default()
+        },
+        hooks: Some(&HOOK),
+        ..LangTables::default()
+    };
+    let out = format_with_tables(src, tables, 200);
+    assert!(
+        !out.trim_end_matches('\n').contains('\n'),
+        "NotBody clause should not force a break: {out}"
     );
 }
 
