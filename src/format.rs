@@ -254,6 +254,44 @@ pub enum BreakRule {
     ForceFlat,
 }
 
+/// Break policy for the value list of a `parent_head keyword` option.
+///
+/// The generic printer evaluates this against the value list's direct child
+/// count. It carries no language vocabulary; the consumer supplies the
+/// `(parent_head, keyword)` rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValueBreak {
+    /// Use the generic descendant/width decision.
+    #[default]
+    Auto,
+    /// Break whenever the value list has at least one child.
+    AlwaysNonEmpty,
+    /// Break when the child count is at least `n`.
+    ChildrenAtLeast(usize),
+    /// Break when the child count is greater than `n`.
+    ChildrenMoreThan(usize),
+    /// Never force a context break; width and descendant rules still apply.
+    Never,
+}
+
+/// One data-driven break rule for the value list of a `(parent head, keyword)`
+/// option.
+///
+/// `parent_head` or `keyword` may be `"*"` to wildcard that side. When the
+/// value list breaks, the generic printer lays it out one entry per line with
+/// normal comment attachment. Distinct render families (pair runs, modifier
+/// headers) are a separate printer-sink extension and are not part of this
+/// data rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValueContextRule {
+    /// Head symbol of the enclosing form, or `"*"` for any head.
+    pub parent_head: &'static str,
+    /// Option keyword name without the leading colon, or `"*"` for any kw.
+    pub keyword: &'static str,
+    /// Break policy for the value list.
+    pub break_rule: ValueBreak,
+}
+
 /// Optional pure layout policy.
 ///
 /// Every method has a default that reproduces the generic data-driven
@@ -261,18 +299,19 @@ pub enum BreakRule {
 /// are decisions or indices, never formatted strings; the printer owns all
 /// text output. Hooks affect layout only and never change parse semantics.
 ///
-/// Grouping into flags, keyword/value pairs, variadic runs and pair lists is
-/// data: configure [`Classes`] and [`OrderingRules`]. Hooks cover the two
-/// decisions that static name tables cannot express: header extent and the
-/// flat-versus-break choice.
+/// Most policy is data: keyword classes, ordering, forced-break heads, value
+/// contexts, header arity and thresholds live on [`LangTables`]. Hooks cover
+/// the few decisions that are real consumer code: write-body atom vocabulary,
+/// header/break overrides, and structured modifier-header layout.
 pub trait LayoutHooks: Sync {
     /// Override the header token count for a list. Return `None` to use the
-    /// generic default (head plus one optional simple binding atom).
+    /// table value or the generic default (head plus one optional simple
+    /// binding atom).
     fn header_range(&self, _ctx: &LayoutCtx<'_>) -> Option<HeaderRange> {
         None
     }
 
-    /// Override the flat-versus-multi-line decision. Return
+    /// Override the flat-versus-multi-line decision for a list. Return
     /// [`BreakRule::Auto`] to use the generic rules.
     ///
     /// [`BreakRule::ForceFlat`] is not absolute: a form that does not fit the
@@ -280,6 +319,14 @@ pub trait LayoutHooks: Sync {
     /// stays lossless and readable.
     fn break_decision(&self, _ctx: &LayoutCtx<'_>) -> BreakRule {
         BreakRule::Auto
+    }
+
+    /// Whether `atom_text` is a write-body atom inside a write form of `head`.
+    /// The default returns `false`, so the generic structural body detection
+    /// applies. Consumers override to add their own body-head vocabulary
+    /// without putting names in the crate.
+    fn is_write_body_atom(&self, _head: &str, _atom_text: &str) -> bool {
+        false
     }
 }
 
@@ -292,16 +339,27 @@ pub struct LangTables {
     /// Option ordering and import sorting.
     pub ordering: OrderingRules,
     /// List heads whose bodies always break onto multiple lines (even when
-    /// they would fit on one). This is the data-driven replacement for
-    /// hard-coded per-language head special cases. Empty by default.
+    /// they would fit on one). Empty by default.
     pub force_break_heads: &'static [&'static str],
     /// Groups of top-level head names whose adjacent nodes collapse blank
     /// lines between them when
-    /// [`FormatConfig::tight_adjacent_groups`] is set. Each inner slice is one
-    /// group, e.g. `&[&["module", "import"], &["relation"]]`. Empty by default.
+    /// [`FormatConfig::tight_adjacent_groups`] is set. Empty by default.
     pub tight_groups: &'static [&'static [&'static str]],
-    /// Optional context hook for layout decisions that static tables cannot
-    /// express. `None` reproduces the generic data-driven behavior.
+    /// Value-list layout and break rules keyed by `(parent_head, keyword)`.
+    /// First match wins; `"*"` wildcards either side. Empty by default.
+    pub value_contexts: &'static [ValueContextRule],
+    /// Number of leading binding atoms kept on the header line per head:
+    /// `(head, count)` where count excludes the head symbol. Heads not listed
+    /// use the generic heuristic (one extra simple atom).
+    pub header_binding_atoms: &'static [(&'static str, usize)],
+    /// Force a break when a form of `head` has more than `n` direct children:
+    /// `(head, n)`. Empty by default.
+    pub break_if_children_above: &'static [(&'static str, usize)],
+    /// Force a break when a form of `head` has at least `n` keyword options:
+    /// `(head, n)`. Heads not listed use the generic option-count threshold.
+    pub break_if_keyword_options_at_least: &'static [(&'static str, usize)],
+    /// Optional context hook for decisions that static tables cannot express.
+    /// `None` reproduces the generic data-driven behavior.
     pub hooks: Option<&'static dyn LayoutHooks>,
 }
 
@@ -321,6 +379,10 @@ impl LangTables {
             },
             force_break_heads: &[],
             tight_groups: &[],
+            value_contexts: &[],
+            header_binding_atoms: &[],
+            break_if_children_above: &[],
+            break_if_keyword_options_at_least: &[],
             hooks: None,
         }
     }
@@ -333,6 +395,49 @@ impl LangTables {
         self.tight_groups
             .iter()
             .position(|group| group.contains(&head))
+    }
+
+    /// First value-context rule matching `(parent_head, keyword)`, with
+    /// `"*"` wildcards. Exact matches are preferred over wildcard rows; among
+    /// equal specificity the first table row wins.
+    fn value_context(&self, parent_head: &str, keyword: &str) -> Option<&ValueContextRule> {
+        let mut best: Option<(u8, &ValueContextRule)> = None;
+        for rule in self.value_contexts {
+            let head_ok = rule.parent_head == parent_head || rule.parent_head == "*";
+            let kw_ok = rule.keyword == keyword || rule.keyword == "*";
+            if !head_ok || !kw_ok {
+                continue;
+            }
+            let specificity = u8::from(rule.parent_head != "*") + u8::from(rule.keyword != "*");
+            if best.is_none_or(|(s, _)| specificity > s) {
+                best = Some((specificity, rule));
+            }
+        }
+        best.map(|(_, rule)| rule)
+    }
+
+    /// Configured leading binding-atom count (excluding the head) for `head`.
+    fn header_binding_atoms(&self, head: &str) -> Option<usize> {
+        self.header_binding_atoms
+            .iter()
+            .find(|(h, _)| *h == head)
+            .map(|(_, n)| *n)
+    }
+
+    /// Configured direct-child break threshold `children > n` for `head`.
+    fn children_above(&self, head: &str) -> Option<usize> {
+        self.break_if_children_above
+            .iter()
+            .find(|(h, _)| *h == head)
+            .map(|(_, n)| *n)
+    }
+
+    /// Configured keyword-option break threshold for `head`.
+    fn keyword_options_at_least(&self, head: &str) -> Option<usize> {
+        self.break_if_keyword_options_at_least
+            .iter()
+            .find(|(h, _)| *h == head)
+            .map(|(_, n)| *n)
     }
 }
 

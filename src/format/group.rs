@@ -52,6 +52,35 @@ impl Entry {
     }
 }
 
+/// Source text of an atom node, or `None` for lists/errors. Keywords include
+/// their leading colon; parameters include their prefix.
+fn atom_text(node: &Node) -> Option<&str> {
+    match &node.expr {
+        Expr::Atom(
+            AtomKind::Symbol(s)
+            | AtomKind::Word(s)
+            | AtomKind::Keyword(s)
+            | AtomKind::Parameter(s)
+            | AtomKind::String(s),
+        ) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Evaluate a consumer value-context break policy against a value node.
+fn value_break_for(rule: &ValueBreak, val: &Node) -> bool {
+    let Some(children) = val.as_list() else {
+        return false;
+    };
+    let n = children.len();
+    match rule {
+        ValueBreak::Auto | ValueBreak::Never => false,
+        ValueBreak::AlwaysNonEmpty => n > 0,
+        ValueBreak::ChildrenAtLeast(k) => n >= *k,
+        ValueBreak::ChildrenMoreThan(k) => n > *k,
+    }
+}
+
 /// Default number of leading children that form a list header: the head
 /// symbol plus one optional simple binding/source atom. A keyword or a
 /// compound second child starts the option/body run, so the header is one
@@ -257,10 +286,19 @@ impl<'a> Printer<'a> {
         if self.lang.ordering.order_for(head).is_some() && count_keyword_options(children) > 0 {
             return true;
         }
-        if self.lang.classes.is_write_form(head) && write_has_body(self.lang, children) {
+        if self.lang.classes.is_write_form(head) && self.write_form_has_body(head, children) {
             return true;
         }
-        if count_keyword_options(children) >= DEFAULT_BREAK_THRESHOLD {
+        if let Some(n) = self.lang.keyword_options_at_least(head) {
+            if count_keyword_options(children) >= n {
+                return true;
+            }
+        } else if count_keyword_options(children) >= DEFAULT_BREAK_THRESHOLD {
+            return true;
+        }
+        if let Some(n) = self.lang.children_above(head)
+            && children.len() > n
+        {
             return true;
         }
 
@@ -275,9 +313,13 @@ impl<'a> Printer<'a> {
                 let val = &children[j + 1];
                 // A pair-list value is structural: force the enclosing form
                 // onto multiple lines even when the flat rendering would fit.
-                // Pair alignment itself is consumer policy; the generic printer
-                // lays the nested value out with the shared width/indent rules.
                 if self.lang.classes.is_pair_list_keyword(kw) && val.as_list().is_some() {
+                    return true;
+                }
+                // Consumer value-context break policy for this option value.
+                if let Some(rule) = self.lang.value_context(head, kw)
+                    && value_break_for(&rule.break_rule, val)
+                {
                     return true;
                 }
                 if self.must_be_multiline(val) {
@@ -292,6 +334,18 @@ impl<'a> Printer<'a> {
             }
         }
         false
+    }
+
+    /// Whether a write form contains a body atom. Uses the consumer hook when
+    /// one is registered so body-head vocabulary stays consumer data;
+    /// otherwise falls back to the generic body-atom set.
+    fn write_form_has_body(&self, head: &str, children: &[Node]) -> bool {
+        let Some(hooks) = self.lang.hooks else {
+            return write_has_body(self.lang, children);
+        };
+        children.iter().skip(1).any(|n| {
+            atom_text(n).is_some_and(|text| hooks.is_write_body_atom(head, text) || is_body_atom(n))
+        })
     }
 
     fn render_flat(&self, node: &Node) -> String {
@@ -386,11 +440,21 @@ impl<'a> Printer<'a> {
             return;
         }
 
-        // Generic header: the head symbol plus an optional simple
-        // binding/source atom (e.g. `relation t`, `query q`). A keyword or a
-        // compound second child starts the option/body run, so the header is
-        // just the head. A consumer hook may override the header range.
+        // Header extent resolution order:
+        //   1. consumer header_range hook (highest priority),
+        //   2. per-head binding-atom table,
+        //   3. generic heuristic (head plus one optional simple atom).
         let mut header_end = default_header_end(children);
+        if let Some(binding) = self.lang.header_binding_atoms(head) {
+            let count = 1 + binding;
+            let capped = count.min(children.len());
+            // Never swallow a leading keyword option into the header.
+            let mut end = 1usize;
+            while end < capped && !is_keyword(&children[end]) {
+                end += 1;
+            }
+            header_end = end;
+        }
         let header_ctx = LayoutCtx {
             head,
             node,

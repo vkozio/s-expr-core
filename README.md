@@ -61,7 +61,9 @@ assert_eq!(s_expr_core::pretty_print(&nodes), "(a [b] {c})");
 assert_eq!(nodes[0].as_list().unwrap()[1].kind(), Some(s_expr_core::BracketKind::Square));
 ```
 
-**Changelog:** v0.6.0 adds the opt-in dialect atom modes (`Unsigned`, `Parameter`, `Word`), shared lexer/recover classification, `Slots`, cursor `atom_at`/`in_string_at`, `ParseErrorCode::name()` plus the four slot error variants, fallible `Node::expect_*` accessors, and the table-driven lossless formatter. Breaking/upgrade notes:
+**Changelog:** v0.7.0 extends the lossless formatter with additive, vocabulary-free layout configuration. `LangTables` gains `value_contexts` (`(parent_head, keyword)` break rules with `"*"` wildcards and `ValueBreak` policies), `header_binding_atoms`, `break_if_children_above`, and `break_if_keyword_options_at_least`. The optional `LayoutHooks` trait object adds `header_range`, `break_decision`, and `is_write_body_atom`; `BreakRule` is `Auto`/`ForceMultiLine`/`ForceFlat`. `None` hooks and empty tables reproduce the v0.6.0 output. Existing `format_lossless`/`format_lossless_with` signatures are unchanged.
+
+v0.6.0 adds the opt-in dialect atom modes (`Unsigned`, `Parameter`, `Word`), shared lexer/recover classification, `Slots`, cursor `atom_at`/`in_string_at`, `ParseErrorCode::name()` plus the four slot error variants, fallible `Node::expect_*` accessors, and the table-driven lossless formatter. Breaking/upgrade notes:
 
 - `AtomKind` gains `Unsigned`, `Parameter`, `Word`; exhaustive matches need new arms.
 - `ParseErrorCode` gains `UnknownOption`, `DuplicateOption`, `MissingOptionValue`, `OddArguments`. It is not `#[non_exhaustive]`, so exhaustive matches over `ParseErrorCode` also need arms (or a wildcard).

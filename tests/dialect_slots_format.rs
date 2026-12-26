@@ -442,8 +442,7 @@ fn kozo_tables() -> LangTables {
             sort_imports: false,
         },
         force_break_heads: &["relation"],
-        tight_groups: &[],
-        hooks: None,
+        ..LangTables::default()
     }
 }
 
@@ -764,6 +763,116 @@ fn hook_header_range_changes_header_extent() {
     assert!(
         lines.iter().any(|l| l.trim_start() == "b"),
         "binding atom should move to its own indented line: {out}"
+    );
+}
+
+// ---- data-driven context rules and thresholds (ADR 0002) -----------------
+
+use s_expr_core::{ValueBreak, ValueContextRule};
+
+fn format_with_tables(src: &str, tables: LangTables, width: usize) -> String {
+    let config = FormatConfig {
+        max_width: width,
+        ..FormatConfig::default()
+    };
+    format_lossless_with(src, &DialectConfig::default(), &config, &tables)
+        .expect("format with tables")
+}
+
+#[test]
+fn value_context_always_non_empty_breaks_value_list() {
+    // Without a rule, a short value list stays on one line (ignoring the
+    // trailing newline the printer always adds).
+    let src = "(widget :items (a b))";
+    let plain = format_with_tables(src, LangTables::default(), 200);
+    assert!(
+        !plain.trim_end_matches('\n').contains('\n'),
+        "baseline should be flat: {plain}"
+    );
+
+    // The (widget, items) context forces a break whenever the value list has
+    // children. Generic fake names only; the crate knows no vocabulary.
+    let tables = LangTables {
+        value_contexts: &[ValueContextRule {
+            parent_head: "widget",
+            keyword: "items",
+            break_rule: ValueBreak::AlwaysNonEmpty,
+        }],
+        ..LangTables::default()
+    };
+    let out = format_with_tables(src, tables, 200);
+    assert!(
+        out.trim_end_matches('\n').contains('\n'),
+        "context rule should force an internal break: {out}"
+    );
+}
+
+#[test]
+fn keyword_option_threshold_table_overrides_default() {
+    // Two keyword options: generic threshold is 5, so default stays flat;
+    // a per-head threshold of 2 forces the break.
+    let src = "(gadget :a 1 :b 2)";
+    let plain = format_with_tables(src, LangTables::default(), 200);
+    assert!(
+        !plain.trim_end_matches('\n').contains('\n'),
+        "baseline should be flat: {plain}"
+    );
+
+    let tables = LangTables {
+        break_if_keyword_options_at_least: &[("gadget", 2)],
+        ..LangTables::default()
+    };
+    let out = format_with_tables(src, tables, 200);
+    assert!(
+        out.trim_end_matches('\n').contains('\n'),
+        "threshold table should force an internal break: {out}"
+    );
+}
+
+#[test]
+fn header_binding_atoms_table_keeps_two_bindings_in_header() {
+    // Default header keeps at most one extra simple atom. The table grants
+    // two for head "panel"; force a break so header/entry lines are visible.
+    let src = "(panel one two :a 1)";
+    let tables = LangTables {
+        force_break_heads: &["panel"],
+        header_binding_atoms: &[("panel", 2)],
+        ..LangTables::default()
+    };
+    let out = format_with_tables(src, tables, 200);
+    let header_line = out.lines().next().unwrap_or("");
+    assert!(
+        header_line.contains("one") && header_line.contains("two"),
+        "both binding atoms should stay on the header line: {out}"
+    );
+}
+
+struct BodyHook;
+impl LayoutHooks for BodyHook {
+    fn is_write_body_atom(&self, _head: &str, text: &str) -> bool {
+        text == "yield"
+    }
+}
+
+#[test]
+fn write_body_hook_adds_consumer_body_vocabulary() {
+    static HOOK: BodyHook = BodyHook;
+    // `yield` is not generic body structure, but the hook marks it as a body
+    // atom for write forms, so a write form containing it breaks.
+    let src = "(insert :rows (yield 1))";
+    let tables = LangTables {
+        classes: Classes {
+            write_forms: &["insert"],
+            variadic_options: &["rows"],
+            ..Classes::default()
+        },
+        hooks: Some(&HOOK),
+        ..LangTables::default()
+    };
+    let out = format_with_tables(src, tables, 200);
+    assert!(
+        out.contains('\n'),
+        "write-body hook should force break: {out}"
     );
 }
 
