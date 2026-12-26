@@ -40,62 +40,56 @@ For each list node the machine builds a `LayoutCtx`:
 The context borrows the node tree. It exposes read-only accessors. It does
 not expose mutable printer state.
 
-### 2. Static rules first
+### 2. Data first, one hook object
 
-Extend the existing tables before adding callbacks:
+Grouping and name-based policy stay data. The existing tables already cover:
 
-- `header_shapes`: head name to header token count, when the header is longer
-  than the default one or two tokens.
-- `break_thresholds`: head name to maximum flat child or entry count; the form
-  breaks when the count is exceeded.
-- `prefix_keywords`: head name to keywords that render as leading modifiers
-  before the header, in source order.
-- `pair_keywords` and `body_heads` already exist as class data; reuse them for
-  grouping instead of adding parallel lists.
+- keyword classes: flags, write/body forms, variadic options, pair-list
+  keywords (`Classes`);
+- per-head option order and import sorting (`OrderingRules`);
+- heads that always break (`force_break_heads`);
+- adjacent top-level blank-line groups (`tight_groups`).
 
-Static rules are `const` slices. They remain the stable, versioned surface.
-
-### 3. Narrow context hook
-
-When data is insufficient, add one optional trait object on `LangTables`:
+Do not add parallel name-to-value slices for thresholds, header shapes or
+prefix keywords. Those decisions depend on structure and context, so they go
+through one optional trait object on `LangTables`:
 
 ```rust
-pub trait LayoutHooks {
+pub trait LayoutHooks: Sync {
     fn header_range(&self, ctx: &LayoutCtx<'_>) -> Option<HeaderRange> { None }
     fn break_decision(&self, ctx: &LayoutCtx<'_>) -> BreakRule { BreakRule::Auto }
-    fn entry_kind(&self, ctx: &LayoutCtx<'_>, index: usize) -> Option<EntryKind> { None }
-    fn leading_modifiers(&self, ctx: &LayoutCtx<'_>) -> usize { 0 }
 }
 ```
+
+`LangTables` carries `hooks: Option<&'static dyn LayoutHooks>`. `None`
+reproduces the generic data-driven behavior. A consumer supplies a static
+hook implementation; no generics or lifetimes are added to the entry points.
+
+`LayoutCtx` borrows the node tree and exposes the head symbol, node, children,
+computed header extent, tables and config through read-only accessors.
 
 Rules:
 
 - Every method has a default. A consumer implements only the cases it needs.
 - Hooks are pure: they inspect the context and return data. They do not print,
   do not mutate nodes and do not perform I/O.
-- Returned values are enums or indices, not formatted strings. The machine
-  owns all text output.
+- Returned values are decisions or indices, not formatted strings. The
+  machine owns all text output.
 - A hook never changes parse semantics. It affects layout only.
-- `BreakRule` is `Auto`, `ForceMultiLine`, or `ForceFlat`. `ForceFlat` still
-  yields to a hard width overflow or a breaking comment, so output stays
-  lossless and readable.
 
-### 4. Entry kinds
+`header_range` returns `HeaderRange { token_count }` to override the default
+header (the head plus one optional simple binding atom). The count is clamped
+to the child range.
 
-`EntryKind` names the grouping the machine already supports:
+`break_decision` returns `Auto`, `ForceMultiLine`, or `ForceFlat`. `Auto` runs
+the generic rules: breaking comments, forced-break heads, configured option
+order, write forms with a body, the generic option-count threshold, pair-list
+values and forced breaks in descendants. `ForceMultiLine` breaks immediately.
+`ForceFlat` skips those rules, but a form that still exceeds the configured
+width or carries a breaking comment breaks in the printer, so output stays
+lossless and readable.
 
-- `Flag`
-- `KeywordValue`
-- `Variadic`
-- `PairRun`
-- `TagPair`
-- `Body`
-- `Modifier`
-
-The hook classifies a child when table data is not enough. The machine keeps
-comment attachment and blank-line policy for every kind.
-
-### 5. Losslessness and strictness
+### 3. Losslessness and strictness
 
 The existing contract is unchanged:
 
@@ -106,10 +100,10 @@ The existing contract is unchanged:
   Reordering stays limited to declared option ordering, with comments
   attached to their moved entry.
 
-### 6. Versioning
+### 4. Versioning
 
-The API is additive. New table fields get defaults through `..Default::default()`
-and `LangTables::empty()`. New trait methods get default implementations.
+The API is additive. `LangTables` derives `Default` and `LangTables::empty()`
+sets `hooks` to `None`. New trait methods get default implementations.
 Consumers that do not set hooks keep byte-identical output.
 
 ## Non-goals
@@ -141,10 +135,11 @@ Costs:
 
 ## Acceptance
 
-- Generic tests cover each static rule and each hook method with a small
-  neutral fixture language.
+- Neutral fixture tests cover `break_decision` (`ForceMultiLine`, `ForceFlat`,
+  `Auto`) and `header_range`, including that the machine invokes the hook.
 - A table-only consumer and a hook consumer both format through
   `format_lossless_with`.
 - Lossless mode preserves error text and comments; strict mode returns `None`
   on errors.
-- Default output for consumers without hooks is unchanged.
+- Default output for consumers without hooks is unchanged; the existing
+  formatter test suite stays green.
