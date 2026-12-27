@@ -6,6 +6,7 @@
 //! vocabulary of its own.
 
 use super::*;
+use crate::BracketKind;
 
 // ---------------------------------------------------------------------------
 // Entries
@@ -92,6 +93,45 @@ fn is_anonymous_value_list(node: &Node) -> bool {
     node.as_list()
         .and_then(|c| c.first())
         .is_some_and(|first| first.as_list().is_some())
+}
+
+/// Index range of bulk tuple rows in a write form's children, if the form is
+/// a bulk write head. Rows are square-bracket list nodes appearing after the
+/// head symbol and its optional relation/source atom. Returns `(header_end,
+/// row_indices)` where `header_end` is the child index just past the
+/// `(verb relation)` header and `row_indices` lists every square row in source
+/// order.
+///
+/// Recognition is restricted to write heads: a square list used as a plain
+/// value (`:v [1 2 3]`) keeps generic list rules. Named keyword pairs and
+/// `:require`/`:tag` entries are not rows; they stay on the header line or
+/// after the rows without being dropped or reordered, so mixed invalid input
+/// remains lossless.
+fn bulk_write_rows(
+    lang: &LangTables,
+    head: &str,
+    children: &[Node],
+) -> Option<(usize, Vec<usize>)> {
+    if !lang.classes.is_write_form(head) {
+        return None;
+    }
+    // Header: head symbol plus one optional simple relation/source atom. A
+    // keyword or a compound second child starts the option/row run.
+    let mut header_end = 1usize;
+    if children.len() >= 2 && !is_keyword(&children[1]) && children[1].as_list().is_none() {
+        header_end = 2;
+    }
+
+    let mut rows = Vec::new();
+    for (i, child) in children.iter().enumerate().skip(header_end) {
+        if child.kind() == Some(BracketKind::Square) {
+            rows.push(i);
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some((header_end, rows))
 }
 
 /// Evaluate a consumer value-context break policy against a value node.
@@ -325,12 +365,49 @@ impl<'a> Printer<'a> {
         };
 
         let ctx = self.layout_ctx(node, children);
+        let head = ctx.head;
+
         if let Some(hooks) = self.lang.hooks {
             match hooks.break_decision(&ctx) {
                 BreakRule::ForceMultiLine => return true,
                 BreakRule::ForceFlat => return false,
                 BreakRule::Auto => {}
             }
+        }
+
+        // Clean write data (A4): a write head with no consumer-marked explicit
+        // body clause never breaks by width, trailing comment length, option
+        // count, child count or descendant structure. A comment that has form
+        // content after it (a full-line comment between pairs, or an inline
+        // `;` comment followed by more children) physically requires a line
+        // break: a `;` comment runs to end of line, so following pairs cannot
+        // share its line without being commented out. Such comments take the
+        // multiline entry path, which attaches them losslessly. Only a comment
+        // trailing the final child is compatible with a flat form. An explicit
+        // Body hook decision is handled below and also breaks.
+        let clean_write = self.lang.classes.is_write_form(head)
+            && !self.write_form_has_explicit_body(head, children);
+        if clean_write {
+            if self.write_value_has_author_break(children) {
+                // A value the author already laid out across lines keeps its
+                // own vertical rendering, which makes the enclosing form
+                // multiline as well.
+                return true;
+            }
+            if !has_breaking_comment(self.comments, node.span) {
+                // No comment physically requires a newline: clean write data
+                // stays flat regardless of width, option/child count or
+                // descendant structure (A4, A5). A trailing comment after the
+                // closing delimiter is outside the node span and also stays
+                // flat via the top-item printer.
+                return false;
+            }
+            // A line/full-line comment inside the form has form content after
+            // it (or precedes the closing delimiter on its own line). A `;`
+            // comment runs to end-of-line, so collapsing the form flat would
+            // swallow following tokens or misplace the close paren. Fall
+            // through to the generic comment/entry logic, which selects the
+            // multiline entry renderer and attaches the comment losslessly.
         }
 
         if has_breaking_comment(self.comments, node.span) {
@@ -347,8 +424,6 @@ impl<'a> Printer<'a> {
         {
             return true;
         }
-
-        let head = ctx.head;
 
         if self.lang.is_forced_break_head(head) {
             return true;
@@ -368,6 +443,16 @@ impl<'a> Printer<'a> {
         if self.lang.classes.is_write_form(head)
             && self.write_form_has_explicit_body(head, children)
         {
+            return true;
+        }
+        // Author line breaks between options are preserved for non-write
+        // declarative forms (A8): once the author laid the header/options across
+        // lines, the form stays multiline even when it would fit. Write data is
+        // exempt (handled above); body-clause and forced heads already break.
+        // Scope: only forms with a configured OrderSpec, plus body-clause and
+        // forced-break heads, so a plain call the author happened to wrap keeps
+        // today's fit behavior.
+        if self.preserve_author_breaks(head) && self.source_break_after_header(node, children) {
             return true;
         }
         if let Some(n) = self.lang.keyword_options_at_least(head) {
@@ -475,6 +560,79 @@ impl<'a> Printer<'a> {
             }
         }
         false
+    }
+
+    /// Whether any value inside a clean write form was already laid out across
+    /// lines by the author. This is the one descendant break that A4 preserves:
+    /// the enclosing write form stays compact as a form, but a value the author
+    /// broke keeps its own vertical rendering. The trigger is stable and
+    /// idempotent because vertical output preserves the inter-child line break.
+    ///
+    /// Keyword option values and square tuple rows are both inspected. A
+    /// physical line break between the value's children, or a line comment
+    /// inside the value, counts; ordinary width overflow does not.
+    fn write_value_has_author_break(&self, children: &[Node]) -> bool {
+        let mut j = 0usize;
+        while j < children.len() {
+            if keyword_name(&children[j]).is_some()
+                && !self.lang.classes.is_flag(keyword_name(&children[j]).unwrap_or(""))
+                && j + 1 < children.len()
+            {
+                let val = &children[j + 1];
+                if self.node_preserves_lines(val) {
+                    return true;
+                }
+                j += 2;
+            } else {
+                if self.node_preserves_lines(&children[j]) {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        false
+    }
+
+    /// Whether a list value node uses the preserve-lines vertical strategy:
+    /// the author placed a physical line break between its children, or a line
+    /// comment sits inside it. Mirrors the anonymous-value-list trigger but is
+    /// not restricted to anonymous lists, because write-form tuple rows and
+    /// option values are bracket/paren lists of any shape.
+    fn node_preserves_lines(&self, node: &Node) -> bool {
+        if node.as_list().is_none() {
+            return false;
+        }
+        source_has_line_break_between_children(self.source, node)
+            || has_breaking_comment(self.comments, node.span)
+    }
+
+    /// Whether author line breaks between options should be preserved for
+    /// `head` (A8). Write forms are exempt and handled by the clean-write path.
+    /// The scope is deliberately limited so a plain call the author happened to
+    /// wrap keeps today's fit behavior: only heads with a configured
+    /// [`OrderSpec`], body-clause heads and forced-break heads preserve an
+    /// author's multiline option layout.
+    fn preserve_author_breaks(&self, head: &str) -> bool {
+        self.lang.ordering.order_for(head).is_some()
+            || self.lang.is_body_clause_head(head)
+            || self.lang.is_forced_break_head(head)
+    }
+
+    /// Whether the source text of `node` contains a physical line break between
+    /// the end of its header children and the end of the list — i.e. the author
+    /// put an option/body child on a later line than the header. The header is
+    /// resolved with the same default heuristic as the multiline printer.
+    fn source_break_after_header(&self, node: &Node, children: &[Node]) -> bool {
+        let header_end = default_header_end(children).max(1);
+        let Some(last_header) = children.get(header_end.saturating_sub(1)) else {
+            return false;
+        };
+        let start = last_header.span.end.byte as usize;
+        let end = node.span.end.byte as usize;
+        if end <= start || start >= self.source.len() || end > self.source.len() {
+            return false;
+        }
+        self.source[start..end].contains('\n')
     }
 
     /// Whether a write form contains a body clause.
@@ -587,10 +745,38 @@ impl<'a> Printer<'a> {
             Expr::Atom(_) => self.out.push_str(slice(self.source, node.span)),
             Expr::Error(t) => self.out.push_str(t),
             Expr::List(_, children) => {
+                let head = first_symbol(node).unwrap_or("");
+                let is_clean_write = self.lang.classes.is_write_form(head)
+                    && !self.write_form_has_explicit_body(head, children);
+
+                // Bulk write rows (A2, A3, A4): a clean write head with two or
+                // more square tuple rows prints the `(verb relation` header
+                // line, one row per line, then trailing named entries. Rows are
+                // never wrapped, however long. This fires before the flat gate
+                // and before generic multiline entry printing.
+                if is_clean_write
+                    && let Some((header_end, rows)) = bulk_write_rows(self.lang, head, children)
+                    && rows.len() >= 2
+                {
+                    self.print_bulk_write(node, children, depth, header_end, &rows);
+                    return;
+                }
+
                 let force_multi = self.must_be_multiline(node);
                 if !force_multi {
+                    // Ordered non-write forms render flat with options in
+                    // canonical order (A7). Write heads and forms without an
+                    // OrderSpec return None and use source-order flat rendering.
+                    if let Some(sorted) = self.render_flat_sorted(node, children) {
+                        self.out.push_str(&sorted);
+                        return;
+                    }
                     let flat = self.render_flat(node);
-                    if self.fits_current_line(&flat) {
+                    // Clean write data never breaks by width (A4): skip the
+                    // fits gate and always take the flat branch. A full-line
+                    // comment or an author-broken value already forced
+                    // force_multi above and is handled by the vertical paths.
+                    if is_clean_write || self.fits_current_line(&flat) {
                         self.out.push_str(&flat);
                         return;
                     }
@@ -606,6 +792,87 @@ impl<'a> Printer<'a> {
                 }
             }
         }
+    }
+
+    /// Print a bulk write form (A2/A3): the `(verb relation)` header stays on
+    /// the header line, then every square tuple row prints on its own indented
+    /// line, and any named entries (`:require`, `:tag`, pairs, flags) print after
+    /// the rows in source order, one grouped entry per line.
+    ///
+    /// Mixed square rows and named pairs are invalid parser input, but the
+    /// formatter is lossless: no child is dropped or reordered. Interspersed
+    /// named entries print on their own lines at the same indent, in their
+    /// original position relative to the rows. A row is rendered flat with its
+    /// own bracket characters and is never wrapped, however long.
+    fn print_bulk_write(
+        &mut self,
+        node: &Node,
+        children: &[Node],
+        depth: usize,
+        header_end: usize,
+        rows: &[usize],
+    ) {
+        let body_depth = depth + 1;
+        let (open, close) = match &node.expr {
+            Expr::List(kind, _) => ((*kind).open_char(), (*kind).close_char()),
+            _ => ('(', ')'),
+        };
+        let row_set: std::collections::HashSet<usize> = rows.iter().copied().collect();
+
+        // Header line: verb, relation and any leading children before the first
+        // row (there are normally none beyond the relation atom).
+        let first_row = rows.first().copied().unwrap_or(header_end);
+        let header_stop = first_row.max(header_end);
+
+        self.out.push(open);
+        for (i, child) in children[..header_stop].iter().enumerate() {
+            if i > 0 {
+                self.out.push(' ');
+            }
+            let text = self.render_flat(child);
+            self.out.push_str(&text);
+        }
+
+        // Walk the remaining children in source order, grouping a non-flag
+        // keyword with its one value node. Each row or grouped entry gets its
+        // own line.
+        let mut idx = header_stop;
+        while idx < children.len() {
+            let child = &children[idx];
+            self.push_newlines(1);
+            self.push_indent(body_depth);
+
+            if row_set.contains(&idx) {
+                // Row: flat, never wrapped.
+                let text = self.render_flat(child);
+                self.out.push_str(&text);
+                idx += 1;
+                continue;
+            }
+
+            // Named entry. Render the keyword (or bare child), then consume its
+            // value node when this is a value-taking keyword.
+            let kw_text = self.render_flat(child);
+            self.out.push_str(&kw_text);
+            let kw = keyword_name(child);
+            let takes_value = kw.is_some_and(|name| !self.lang.classes.is_flag(name));
+            if takes_value && idx + 1 < children.len() {
+                let next = &children[idx + 1];
+                // Do not swallow a square row or another keyword as a value.
+                if next.kind() != Some(BracketKind::Square) && keyword_name(next).is_none() {
+                    self.out.push(' ');
+                    let val_text = self.render_flat(next);
+                    self.out.push_str(&val_text);
+                    idx += 2;
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+
+        self.push_newlines(1);
+        self.push_indent(depth);
+        self.out.push(close);
     }
 
     /// One-item-per-line strategy for an anonymous option value list.
@@ -696,31 +963,13 @@ impl<'a> Printer<'a> {
         self.out.push(close);
     }
 
-    fn print_list_multiline(&mut self, node: &Node, children: &[Node], depth: usize) {
-        let body_depth = depth + 1;
-        let (open, close) = match &node.expr {
-            Expr::List(kind, _) => ((*kind).open_char(), (*kind).close_char()),
-            _ => ('(', ')'),
-        };
-        let head = first_symbol(node).unwrap_or("");
-        let inner = comments_strictly_inside(self.comments, node.span);
-
-        if children.is_empty() {
-            self.out.push(open);
-            for c in inner {
-                self.push_newlines(1);
-                self.print_comment_line(c.id, body_depth);
-            }
-            self.push_newlines(1);
-            self.push_indent(depth);
-            self.out.push(close);
-            return;
-        }
-
-        // Header extent resolution order:
-        //   1. consumer header_range hook (highest priority),
-        //   2. per-head binding-atom table,
-        //   3. generic heuristic (head plus one optional simple atom).
+    /// Resolve the number of leading header tokens for a list.
+    ///
+    /// Order: consumer `header_range` hook (highest priority), per-head
+    /// binding-atom table, then the generic heuristic (head plus one optional
+    /// simple atom). Shared by the multiline and sorted-flat renderers so both
+    /// agree on where options/rows begin.
+    fn resolve_header_end(&self, node: &Node, children: &[Node], head: &str) -> usize {
         let mut header_end = default_header_end(children);
         if let Some(binding) = self.lang.header_binding_atoms(head) {
             let count = 1 + binding;
@@ -745,6 +994,161 @@ impl<'a> Printer<'a> {
         {
             header_end = range.token_count.clamp(1, children.len().max(1));
         }
+        header_end
+    }
+
+    /// Render a non-write ordered form on a single line with its entries in
+    /// configured [`OrderSpec`] order (A7). Returns `None` when `head` has no
+    /// order spec, is a write form (write pairs keep source order, A6), or the
+    /// rendered text does not fit the current line, in which case the caller
+    /// falls through to the existing multiline path.
+    ///
+    /// Comments are attached to the reordered entries by source span and render
+    /// inline, so reordering never detaches or drops them. Full-line comments
+    /// cannot live on one line; their presence makes the caller use multiline
+    /// via the earlier breaking-comment decision.
+    fn render_flat_sorted(&mut self, node: &Node, children: &[Node]) -> Option<String> {
+        let head = first_symbol(node).unwrap_or("");
+        if self.lang.classes.is_write_form(head) {
+            return None;
+        }
+        self.lang.ordering.order_for(head)?;
+
+        let header_end = self.resolve_header_end(node, children, head);
+        let inner = comments_strictly_inside(self.comments, node.span);
+
+        // Mark comments strictly inside header children as printed with the
+        // header. An inline comment in the gap between the header tokens and
+        // the first entry is the header trailing comment; record it separately
+        // and mark it used so entry attachment does not also claim it.
+        let header_end_byte = children[header_end - 1].span.end.byte as usize;
+        let header_next_start = children
+            .get(header_end)
+            .map(|n| n.span.start.byte as usize)
+            .unwrap_or(node.span.end.byte as usize);
+        let header_end_line = end_line_of(self.lines, children[header_end - 1].span);
+        let mut used = vec![false; inner.len()];
+        let mut header_gap_comment: Option<usize> = None;
+        for child in &children[..header_end] {
+            for (ci, c) in inner.iter().enumerate() {
+                if c.start >= child.span.start.byte as usize
+                    && c.start < child.span.end.byte as usize
+                {
+                    used[ci] = true;
+                }
+            }
+        }
+        for (ci, c) in inner.iter().enumerate() {
+            if c.start >= header_end_byte
+                && c.start < header_next_start
+                && !c.full_line
+                && c.start_line == header_end_line
+            {
+                used[ci] = true;
+                header_gap_comment = Some(c.id);
+                break;
+            }
+        }
+
+        let entries = build_entries(self.lang, head, children, header_end);
+        let entry_comments =
+            attach_comments_to_entries(&entries, children, inner, &used, self.lines);
+
+        let (open, close) = match &node.expr {
+            Expr::List(kind, _) => ((*kind).open_char(), (*kind).close_char()),
+            _ => ('(', ')'),
+        };
+
+        // Render into a scratch buffer. Width fit later accounts for the
+        // current output column plus this text.
+        let mut s = String::new();
+        s.push(open);
+        for (i, child) in children[..header_end].iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            s.push_str(&self.render_flat(child));
+        }
+        if let Some(cid) = header_gap_comment {
+            s.push(' ');
+            s.push_str(self.comments[cid].rendered(self.config.trim_trailing_whitespace));
+        }
+
+        for (ei, entry) in entries.iter().enumerate() {
+            // Leading comments render inline before the entry on the same line.
+            for &cid in &entry_comments.leading[ei] {
+                s.push(' ');
+                s.push_str(self.comments[cid].rendered(self.config.trim_trailing_whitespace));
+            }
+            s.push(' ');
+            self.render_entry_flat(entry, children, &mut s);
+            if let Some(cid) = entry_comments.trailing[ei] {
+                s.push(' ');
+                s.push_str(self.comments[cid].rendered(self.config.trim_trailing_whitespace));
+            }
+        }
+        for &cid in &entry_comments.footer {
+            s.push(' ');
+            s.push_str(self.comments[cid].rendered(self.config.trim_trailing_whitespace));
+        }
+        s.push(close);
+
+        if self.fits_current_line(&s) {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    /// Render one grouped entry onto a single line into `out`, using the flat
+    /// source rendering of each participating child.
+    fn render_entry_flat(&self, entry: &Entry, children: &[Node], out: &mut String) {
+        match entry {
+            Entry::Single(i) | Entry::Flag(i) => {
+                out.push_str(&self.render_flat(&children[*i]));
+            }
+            Entry::KwVal { kw, val } => {
+                out.push_str(&self.render_flat(&children[*kw]));
+                out.push(' ');
+                out.push_str(&self.render_flat(&children[*val]));
+            }
+            Entry::Tag { at, expr } => {
+                out.push_str(&self.render_flat(&children[*at]));
+                out.push(' ');
+                out.push_str(&self.render_flat(&children[*expr]));
+            }
+            Entry::Variadic { kw, vals } => {
+                out.push_str(&self.render_flat(&children[*kw]));
+                for &i in vals {
+                    out.push(' ');
+                    out.push_str(&self.render_flat(&children[i]));
+                }
+            }
+        }
+    }
+
+    fn print_list_multiline(&mut self, node: &Node, children: &[Node], depth: usize) {
+        let body_depth = depth + 1;
+        let (open, close) = match &node.expr {
+            Expr::List(kind, _) => ((*kind).open_char(), (*kind).close_char()),
+            _ => ('(', ')'),
+        };
+        let head = first_symbol(node).unwrap_or("");
+        let inner = comments_strictly_inside(self.comments, node.span);
+
+        if children.is_empty() {
+            self.out.push(open);
+            for c in inner {
+                self.push_newlines(1);
+                self.print_comment_line(c.id, body_depth);
+            }
+            self.push_newlines(1);
+            self.push_indent(depth);
+            self.out.push(close);
+            return;
+        }
+
+        let header_end = self.resolve_header_end(node, children, head);
 
         let header_end_byte = children[header_end - 1].span.end.byte as usize;
         let header_end_line = end_line_of(self.lines, children[header_end - 1].span);
