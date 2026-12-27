@@ -1,8 +1,12 @@
 # 0003. Declarative ordering and composable layout rules
 
-Status: proposed
+Status: accepted direction
 Scope: crate formatter API (`format`, ordering tables, value layouts)
 Date: 2026-12-26
+Supersedes: the `option_order` slice shape and the ordering parts of ADR 0002.
+The additive hook and table direction of ADR 0002 stays in force; this ADR
+replaces only the ordering data shape and adds layout kinds and modifier
+decisions.
 
 ## Context
 
@@ -84,39 +88,67 @@ pub enum MissingPlacement {
 pub enum MissingOrder {
     /// Missing entries keep their original source order (stable).
     Source,
-    /// Missing entries sort by name.
+    /// Missing entries sort by name using byte-wise lexicographic order on
+    /// the UTF-8 name (case-sensitive).
     Alphabetic,
 }
 ```
 
+There are three entry classes, not two:
+
+1. **Known**: the entry has a name that appears in `known`.
+2. **Unknown named**: the entry has a name absent from `known`.
+3. **Unnamed**: the entry has no option name (a body atom, a tag/at entry, or
+   a positional child). Unnamed entries are never reordered and never sorted
+   alphabetically. They keep their source order and remain after all named
+   entries, matching the pre-v0.8 printer rank of `order.len() + 1`.
+
 Semantics:
 
-- Known entries sort by their rank in `known`. Equal ranks do not occur
-  because `known` has unique names.
-- `MissingPlacement::Tail` and `Head` move the missing block after or before
-  the known block. Inside the block, `MissingOrder` selects source order or
-  alphabetic order. The sort is stable, so source order is the default.
-- `MissingPlacement::Preserve` does not move missing entries across known
-  entries. Known entries are ranked among themselves; missing entries keep
-  their source positions and relative order. This matches formatters that
-  only normalize the order of recognized options and leave the rest in place.
+- Known entries sort by their rank in `known`. `known` must contain unique
+  names; if a duplicate is present, the first occurrence wins and later
+  occurrences are ignored. Configuration is static, so this is not a runtime
+  error.
+- Unknown named entries are the "missing" set. `Tail` and `Head` move that
+  block after or before the known block. Inside the block, `MissingOrder`
+  selects source order or alphabetic order. The sort is stable, so source
+  order is the default. Unnamed entries always stay last in source order.
+- `Preserve` mixes ranked known entries with unknown named entries without
+  moving unknown entries across known ones. It is a merge, not a sort:
+  1. Split the input into known entries (with their rank) and other entries
+     (unknown named and unnamed), remembering for each other entry how many
+     known entries precede it in source order (its anchor).
+  2. Emit known entries in rank order.
+  3. Re-insert each other entry at its anchor, preserving source order among
+     entries that share an anchor. Unknown named entries are not ranked;
+     unnamed entries are never moved.
+  This matches formatters that normalize the order of recognized options and
+  leave everything else in its original neighborhood.
+- `Preserve` already fixes unknown entries to source order, so
+  `MissingOrder::Alphabetic` is incompatible with `Preserve`. A `Preserve`
+  specification ignores `missing_order`; consumers should use `Source`. The
+  combination is not an error, but alphabetic order is not applied.
+- When `known` is empty, every named entry is unknown and `placement` has no
+  effect: the engine only applies `missing_order`. This is how import sorting
+  uses the same engine with `Alphabetic`.
 - Comments are attached to their entry. When entries move, their attached
   leading, trailing and inline comments move with them. Ordering never
   detaches or duplicates a comment.
 
-The reusable engine is a pure function over named entries:
+The reusable engine is a pure function over named entries. The higher-ranked
+lifetime ties the returned name to the entry it was read from:
 
 ```rust
 pub fn order_entries<T>(
     entries: &mut [T],
-    name_of: impl Fn(&T) -> Option<&str>,
+    name_of: impl for<'a> Fn(&'a T) -> Option<&'a str>,
     spec: &OrderSpec,
 );
 ```
 
-It ranks known names, applies the missing policy, and performs a stable sort.
-The printer and the import sorter both call this function; there is no
-separate ordering implementation per form.
+It ranks known names, applies the missing policy and the unnamed tail rule,
+and performs a stable reorder. The printer and the import sorter both call
+this function; there is no separate ordering implementation per form.
 
 ### 2. Activation is explicit and per head
 
@@ -134,10 +166,16 @@ pub struct OrderingRules {
 ```
 
 The previous `option_order: &[(&str, &[&str])]` shape is expressed as an
-`OrderSpec` with `missing = Tail`, `missing_order = Source`. Consumers migrate
-by wrapping their existing slices; the old field is replaced in the same
-version because the formatter API is pre-1.0 and the additive v0.7 line already
-shipped the interim shape.
+`OrderSpec` with `missing = Tail`, `missing_order = Source`. To avoid a silent
+source break, `OrderingRules` keeps the old `option_order` field as a
+deprecated conversion input for one minor version: when `orders` is empty, the
+machine builds `OrderSpec` rows from `option_order`. The old field is marked
+`#[deprecated]` and removed in the next minor version. New consumers use
+`orders`. `ValueContextRule` gains the `layout` field with a default of
+`ValueLayout::Entries`; because struct literals cannot use field defaults, the
+crate provides `ValueContextRule::new(parent, keyword, break_rule)` plus a
+`with_layout` builder, and the consumer preset migrates its literals in the
+same change.
 
 ### 3. Value layout kind
 
@@ -186,16 +224,29 @@ knows how to print:
 pub enum ModifierLayout {
     /// Generic header plus entries.
     Default,
-    /// The first `modifier_count` children are modifiers; each prints on its
-    /// own line before the remaining header and body.
+    /// Modifiers stay on the header line while the header fits the configured
+    /// width; when it does not, the first `modifier_count` modifiers break
+    /// onto their own lines before the body.
+    Auto { modifier_count: usize },
+    /// The first `modifier_count` modifiers always print on their own lines
+    /// after the head line, regardless of width.
     BreakBeforeHeader { modifier_count: usize },
 }
 ```
 
 `LayoutHooks::modifier_layout(&LayoutCtx) -> ModifierLayout` defaults to
 `Default`. The machine owns text output and comment attachment; the hook only
-returns the split index. This keeps the escape hatch free of printer buffers
-and rendered strings.
+returns the decision and split index. This keeps the escape hatch free of
+printer buffers and rendered strings.
+
+Interaction with `header_range` (ADR 0002): `modifier_layout` is applied first
+and only decides whether modifier tokens break away from the head line.
+`header_range` then decides how many tokens of the remaining head-plus-binding
+header stay grouped. They are not mutually exclusive: modifiers are removed
+from the header extent before `header_range` is consulted. When
+`modifier_layout` returns `Default`, `header_range` behaves exactly as in
+ADR 0002. The machine clamps both counts to the child range and never drops a
+token.
 
 ### 5. Composition
 
@@ -210,6 +261,23 @@ A consumer formatter is assembled from:
 
 The crate contains no consumer head or keyword names. Empty tables and the
 default hook reproduce generic s-expression formatting.
+
+### 6. Versioning and compatibility
+
+- Output compatibility: consumers that set neither `orders`, layout kinds nor
+  modifier decisions keep the v0.7 default output. The default `OrderSpec`
+  translation is tail/source, which matches the previous rank behavior,
+  including the unnamed tail class.
+- Source compatibility: the `option_order` field stays readable through a
+  deprecated bridge for one minor release. The new `orders`, `layout`,
+  `OrderSpec` and modifier hook are additive. The bridge and the interim
+  v0.7-only `is_write_body_atom` name are removed in the following minor
+  release.
+- Version: this ships as v0.8.0 (new public types and a defaulted hook
+  method). README changelog and the workspace version are updated in the
+  release commit.
+- The hook trait keeps every new method defaulted, so existing `LayoutHooks`
+  implementations continue to compile.
 
 ## Non-goals
 
@@ -249,18 +317,23 @@ Costs:
 ## Acceptance
 
 - Neutral fixture tests use fake head and keyword names only.
-- Ordering tests cover: known rank order; missing tail and head; source vs
-  alphabetic missing order; `Preserve` interleaving; stable order of equal
-  keys; comments moving with reordered entries; first matching order row and
-  `"*"` wildcards.
-- Layout tests cover `Items` one-per-line, `Pairs` grouping and pair comments,
-  break policies, and `BreakBeforeHeader` modifiers.
+- Ordering tests cover: known rank order; unknown named tail and head; the
+  unnamed class staying last in source order and never sorting; source vs
+  alphabetic missing order; `Preserve` anchor-merge interleaving; duplicate
+  names in `known` (first wins); stable order of equal keys; comments moving
+  with reordered entries; first matching order row and `"*"` wildcards; and
+  the deprecated `option_order` bridge producing the same order as an
+  equivalent `OrderSpec`.
+- Layout tests cover `Items` one-per-line, `Pairs` grouping (including an odd
+  trailing node and tag-led groups) and pair comments, break policies,
+  `ModifierLayout::Auto` fitting vs breaking, `BreakBeforeHeader`, and the
+  precedence with `header_range`.
 - Idempotency: formatting an already formatted source does not change it for
   every layout and ordering mode.
 - Lossless mode preserves error text and comments; strict mode returns `None`
   on recovered errors.
 - `cargo test --all-features`, clippy with `-D warnings`, and `cargo fmt
   --check` are green.
-- The consumer preset migrates from the interim `option_order` slice to
-  `OrderSpec` rows and supplies its value contexts, thresholds, write-body
-  hook and modifier policy as data.
+- Consumer preset migration (kozo tables onto `OrderSpec`, value layouts and
+  modifier policy) is tracked in the consumer repository and is not an
+  acceptance criterion of this neutral crate ADR.
