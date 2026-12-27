@@ -79,7 +79,62 @@ fn value_break_for(rule: &ValueBreak, val: &Node) -> bool {
         ValueBreak::AlwaysNonEmpty => n > 0,
         ValueBreak::ChildrenAtLeast(k) => n >= *k,
         ValueBreak::ChildrenMoreThan(k) => n > *k,
+        // Width, comment and source-line preservation are handled by the
+        // generic multiline analysis, not by child count.
+        ValueBreak::FitOrPreserveLines => false,
     }
+}
+
+/// Whether the source text of `node` already contains a physical line break
+/// between its first and last child. This preserves an author's explicit
+/// multi-line layout for a value list even when it would fit on one line and
+/// has no comment. Returns false for atoms, empty lists, or when source spans
+/// are unavailable.
+fn source_has_line_break_between_children(source: &str, node: &Node) -> bool {
+    let Some(children) = node.as_list() else {
+        return false;
+    };
+    if children.len() < 2 {
+        return false;
+    }
+    let first = children.first().expect("checked len").span.end.byte as usize;
+    let last = children.last().expect("checked len").span.start.byte as usize;
+    if last <= first || first >= source.len() || last > source.len() {
+        return false;
+    }
+    source[first..last].contains('\n')
+}
+
+/// Count positional body clauses in a rule/query-like form.
+///
+/// Children after the head symbol are a run of header keyword options
+/// (`:flag`, `:key value`) followed by positional list clauses. Keyword
+/// options and one value node are skipped; bare atoms (the form name, a rule
+/// reference such as `r.0`) are not clauses; each remaining direct list child
+/// is one clause.
+///
+/// Limitation: a variadic option with several list-shaped values before the
+/// body is not grouped by arity here. This does not occur for rule/query
+/// heads in the supported presets; such values would be counted as clauses.
+fn count_body_clauses(children: &[Node]) -> usize {
+    let mut count = 0usize;
+    let mut j = 1usize; // skip head symbol
+    while j < children.len() {
+        if keyword_name(&children[j]).is_some() {
+            j += 1; // keyword
+            // A flag is followed by another keyword or by a clause; only an
+            // actual value node is consumed.
+            if j < children.len() && keyword_name(&children[j]).is_none() {
+                j += 1; // one option value
+            }
+            continue;
+        }
+        if children[j].as_list().is_some() {
+            count += 1;
+        }
+        j += 1;
+    }
+    count
 }
 
 /// Default number of leading children that form a list header: the head
@@ -281,10 +336,21 @@ impl<'a> Printer<'a> {
         if self.lang.is_forced_break_head(head) {
             return true;
         }
-        if self.lang.ordering.order_for(head).is_some() && count_keyword_options(children) > 0 {
+        // Body-clause heads (rule/query-like forms): keyword/value options are
+        // header options; positional list children are body clauses. More than
+        // one clause flows vertically, one short clause may hang.
+        if self.lang.is_body_clause_head(head) && count_body_clauses(children) > 1 {
             return true;
         }
-        if self.lang.classes.is_write_form(head) && self.write_form_has_body(head, children) {
+        // Ordering and layout are independent: having a canonical option order
+        // sorts options but does not force a short form onto multiple lines.
+        // Write forms stay compact unless a consumer hook explicitly marks a
+        // child list as a body clause; the generic structural guess is not a
+        // forced break, because ordinary option/value pairs can resemble body
+        // atoms in mass-insert forms.
+        if self.lang.classes.is_write_form(head)
+            && self.write_form_has_explicit_body(head, children)
+        {
             return true;
         }
         if let Some(n) = self.lang.keyword_options_at_least(head) {
@@ -315,10 +381,20 @@ impl<'a> Printer<'a> {
                     return true;
                 }
                 // Consumer value-context break policy for this option value.
-                if let Some(rule) = self.lang.value_context(head, kw)
-                    && value_break_for(&rule.break_rule, val)
-                {
-                    return true;
+                if let Some(rule) = self.lang.value_context(head, kw) {
+                    if value_break_for(&rule.break_rule, val) {
+                        return true;
+                    }
+                    // FitOrPreserveLines: an author's physical line break or a
+                    // line comment inside the value list turns on vertical
+                    // layout even when child count alone would not.
+                    if rule.break_rule == ValueBreak::FitOrPreserveLines
+                        && val.as_list().is_some()
+                        && (source_has_line_break_between_children(self.source, val)
+                            || has_breaking_comment(self.comments, val.span))
+                    {
+                        return true;
+                    }
                 }
                 if self.must_be_multiline(val) {
                     return true;
@@ -334,6 +410,53 @@ impl<'a> Printer<'a> {
         false
     }
 
+    /// Whether a write form contains a body clause that a consumer hook
+    /// explicitly marked as [`ClauseBody::Body`].
+    ///
+    /// Unlike [`Self::write_form_has_body`], the generic structural guess
+    /// ([`ClauseBody::Generic`] / [`is_body_atom`]) does NOT force a break.
+    /// Mass-insert forms such as `(src :k :v)` can look like body atoms but
+    /// should stay compact; only an explicit consumer decision breaks them.
+    /// With no hook at all this is always false.
+    fn write_form_has_explicit_body(&self, head: &str, children: &[Node]) -> bool {
+        let Some(hooks) = self.lang.hooks else {
+            return false;
+        };
+
+        let explicit = |n: &Node| -> bool {
+            let clause_head = first_symbol(n).or_else(|| atom_text(n)).unwrap_or("");
+            matches!(hooks.write_body_clause(head, clause_head), ClauseBody::Body)
+        };
+
+        let mut j = 2usize;
+        while j < children.len() {
+            if let Some(kw) = keyword_name(&children[j]) {
+                j += 1;
+                if self.lang.classes.is_flag(kw) {
+                    continue;
+                }
+                if self.lang.classes.is_variadic_option(kw) {
+                    while j < children.len() && !is_keyword(&children[j]) {
+                        if explicit(&children[j]) {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                if j < children.len() {
+                    j += 1;
+                }
+            } else {
+                if explicit(&children[j]) {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        false
+    }
+
     /// Whether a write form contains a body clause.
     ///
     /// Without a hook this is the generic structural detection. With a hook,
@@ -341,6 +464,7 @@ impl<'a> Printer<'a> {
     /// force it as body, suppress the generic guess, or leave it generic. The
     /// option/value and variadic traversal mirrors the generic walker so body
     /// clauses inside a variadic value are still reached.
+    #[allow(dead_code)]
     fn write_form_has_body(&self, head: &str, children: &[Node]) -> bool {
         let Some(hooks) = self.lang.hooks else {
             return write_has_body(self.lang, children);

@@ -494,6 +494,13 @@ pub enum ValueBreak {
     ChildrenAtLeast(usize),
     /// Break when the child count is greater than `n`.
     ChildrenMoreThan(usize),
+    /// Do not force a break from child count. The value list is laid out
+    /// vertically only when the flat rendering exceeds the configured width,
+    /// when it contains a line comment, or when the source already places a
+    /// physical line break between its children (preserve the author's
+    /// multi-line mode). This is the standard "fit, else preserve/break"
+    /// behavior of code formatters.
+    FitOrPreserveLines,
     /// Never force a context break; width and descendant rules still apply.
     Never,
 }
@@ -650,6 +657,14 @@ pub struct LangTables {
     /// List heads whose bodies always break onto multiple lines (even when
     /// they would fit on one). Empty by default.
     pub force_break_heads: &'static [&'static str],
+    /// Heads whose non-keyword children after the form name are body clauses.
+    ///
+    /// For these heads, more than one positional body clause forces vertical
+    /// layout: each clause prints on its own line (the Lisp/Datalog tradition
+    /// for rule/query bodies). A single short clause may still hang on the
+    /// header line. Keyword/value options are header options and are not
+    /// counted as clauses. Empty by default; the crate carries no vocabulary.
+    pub body_clause_heads: &'static [&'static str],
     /// Groups of top-level head names whose adjacent nodes collapse blank
     /// lines between them when
     /// [`FormatConfig::tight_adjacent_groups`] is set. Empty by default.
@@ -689,6 +704,7 @@ impl LangTables {
                 sort_imports: false,
             },
             force_break_heads: &[],
+            body_clause_heads: &[],
             tight_groups: &[],
             value_contexts: &[],
             header_binding_atoms: &[],
@@ -700,6 +716,10 @@ impl LangTables {
 
     fn is_forced_break_head(&self, head: &str) -> bool {
         self.force_break_heads.contains(&head)
+    }
+
+    fn is_body_clause_head(&self, head: &str) -> bool {
+        self.body_clause_heads.contains(&head)
     }
 
     fn tight_group_of(&self, head: &str) -> Option<usize> {

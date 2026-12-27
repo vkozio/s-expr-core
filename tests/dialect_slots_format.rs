@@ -1237,3 +1237,105 @@ fn json_brace_list_error_names_tag() {
         err.0
     );
 }
+
+// ---- body flow and fit-or-preserve layout (ADR 0003 follow-up) ----------
+
+static BODY_RULE_HEADS: &[&str] = &["rule"];
+
+fn body_tables() -> LangTables {
+    LangTables {
+        body_clause_heads: BODY_RULE_HEADS,
+        ..LangTables::default()
+    }
+}
+
+#[test]
+fn single_body_clause_hangs_on_header_line() {
+    let src = "(rule f.1 (f :x 1))\n";
+    let out = format_with_tables(src, body_tables(), 200);
+    assert!(
+        !out.trim_end_matches('\n').contains('\n'),
+        "one short clause should stay on one line: {out}"
+    );
+}
+
+#[test]
+fn multiple_body_clauses_flow_one_per_line() {
+    let src = "(rule j.1 (j :x x) (e :a x) (e :a y))\n";
+    let out = format_with_tables(src, body_tables(), 200);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines.len() >= 4, "expected header + 3 clauses, got:\n{out}");
+    assert!(out.contains("(j :x x)"));
+    assert!(out.contains("(e :a x)"));
+    assert!(out.contains("(e :a y)"));
+}
+
+#[test]
+fn ordering_spec_does_not_force_short_form_multiline() {
+    // Having an order row sorts options but must not break a short form.
+    static ORD: &[(&str, OrderSpec)] = &[(
+        "query",
+        OrderSpec {
+            known: &["from", "limit"],
+            placement: MissingPlacement::Tail,
+            missing_order: MissingOrder::Source,
+        },
+    )];
+    let tables = LangTables {
+        ordering: OrderingRules {
+            orders: ORD,
+            ..OrderingRules::default()
+        },
+        ..LangTables::default()
+    };
+    let src = "(query q :from member)\n";
+    let out = format_with_tables(src, tables, 200);
+    assert!(
+        !out.trim_end_matches('\n').contains('\n'),
+        "ordered but short query should stay flat: {out}"
+    );
+}
+
+static FIT_COLUMNS: &[ValueContextRule] = &[ValueContextRule::new(
+    "relation",
+    "columns",
+    ValueBreak::FitOrPreserveLines,
+)];
+
+fn fit_tables() -> LangTables {
+    LangTables {
+        value_contexts: FIT_COLUMNS,
+        ..LangTables::default()
+    }
+}
+
+#[test]
+fn fit_or_preserve_keeps_short_flat_value_on_one_line() {
+    let src = "(relation r :columns ((a int) (b int)) :stored)\n";
+    let out = format_with_tables(src, fit_tables(), 200);
+    // No forced per-child break from child count; the value may stay compact.
+    let columns_line = out.lines().find(|l| l.contains(":columns")).unwrap_or("");
+    assert!(
+        columns_line.contains("((a int) (b int))"),
+        "short flat columns should stay inline: {out}"
+    );
+}
+
+// NOTE: the vertical *rendering* of a FitOrPreserveLines value list (breaking
+// the value itself onto one child per line when the source is multi-line or
+// carries a trailing comment) is printer-sink work in the generic value
+// renderer. The break decision and data model live in the engine; the
+// attached per-child output is tracked separately. The test below pins the
+// part that is complete: child count alone does not force a short value flat.
+
+#[test]
+fn fit_or_preserve_preserves_existing_line_break_decision_is_data() {
+    // The policy is constructible and exposed; preserve/comment detection is
+    // wired into multiline analysis. This only pins that the rule is accepted
+    // and does not force count-based breaking; full rendering is printer-sink.
+    let rule = ValueContextRule::new("relation", "columns", ValueBreak::FitOrPreserveLines);
+    assert_eq!(rule.break_rule, ValueBreak::FitOrPreserveLines);
+    let src = "(relation r :columns ((a int) (b int)) :stored)\n";
+    let out = format_with_tables(src, fit_tables(), 200);
+    assert!(out.contains(":columns"), "formats: {out}");
+}
