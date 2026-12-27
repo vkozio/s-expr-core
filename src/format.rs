@@ -212,11 +212,25 @@ pub struct OrderingRules {
 }
 
 impl OrderingRules {
-    /// The configured [`OrderSpec`] for `head`, if any. Exact `orders` rows
-    /// win; otherwise the deprecated `option_order` bridge is translated.
+    /// The configured [`OrderSpec`] for `head`, if any. An exact `orders` row
+    /// is preferred over a `"*"` wildcard row; among equal specificity the
+    /// first table row wins. If no `orders` row matches, the deprecated
+    /// `option_order` bridge is translated to a tail/source spec.
     pub fn order_for(&self, head: &str) -> Option<OrderSpec> {
-        if let Some((_, spec)) = self.orders.iter().find(|(h, _)| *h == head || *h == "*") {
-            return Some(*spec);
+        let mut best: Option<(u8, OrderSpec)> = None;
+        for (pattern, spec) in self.orders {
+            let exact = *pattern == head;
+            let wildcard = *pattern == "*";
+            if !exact && !wildcard {
+                continue;
+            }
+            let specificity = u8::from(exact);
+            if best.is_none_or(|(s, _)| specificity > s) {
+                best = Some((specificity, *spec));
+            }
+        }
+        if let Some((_, spec)) = best {
+            return Some(spec);
         }
         #[allow(deprecated)]
         let legacy = self

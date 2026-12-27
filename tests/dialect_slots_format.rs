@@ -1053,6 +1053,174 @@ fn deprecated_option_order_bridge_matches_tail_spec() {
     );
 }
 
+// ---- complex and ambiguous ordering cases (ADR 0003 review) --------------
+
+#[test]
+fn order_empty_and_single_element_are_noop() {
+    let spec = OrderSpec {
+        known: &["a"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Source,
+    };
+    let empty: Vec<Row> = vec![];
+    assert_eq!(run(empty, &spec), Vec::<String>::new());
+
+    let single = vec![Row("z", 1)];
+    assert_eq!(run(single, &spec), vec!["z:1"]);
+}
+
+#[test]
+fn order_all_unnamed_keeps_source_order() {
+    let spec = OrderSpec {
+        known: &["a"],
+        placement: MissingPlacement::Head,
+        missing_order: MissingOrder::Alphabetic,
+    };
+    // No named entries: placement and alphabetic must not move unnamed rows.
+    let rows = vec![Row("", 1), Row("", 2), Row("", 3)];
+    assert_eq!(run(rows, &spec), vec![":1", ":2", ":3"]);
+}
+
+#[test]
+fn order_head_keeps_unnamed_last_after_known() {
+    // Head moves missing named first, but unnamed are a separate class and
+    // stay last, after known. This pins the three-class precedence.
+    let spec = OrderSpec {
+        known: &["a"],
+        placement: MissingPlacement::Head,
+        missing_order: MissingOrder::Source,
+    };
+    let rows = vec![Row("a", 1), Row("m", 2), Row("", 3), Row("z", 4)];
+    // missing named block (m,z) -> known (a) -> unnamed.
+    assert_eq!(run(rows, &spec), vec!["m:2", "z:4", "a:1", ":3"]);
+}
+
+#[test]
+fn order_tail_alphabetic_unknown_then_unnamed_source() {
+    // Unknown named sort alphabetically; unnamed are not sorted and keep
+    // source order at the very end, even when alphabetic is requested.
+    let spec = OrderSpec {
+        known: &["k"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Alphabetic,
+    };
+    let rows = vec![
+        Row("k", 1),
+        Row("zeta", 2),
+        Row("", 3),
+        Row("alpha", 4),
+        Row("", 5),
+    ];
+    // known k; named missing alpha,zeta; unnamed source :3,:5.
+    assert_eq!(
+        run(rows, &spec),
+        vec!["k:1", "alpha:4", "zeta:2", ":3", ":5"]
+    );
+}
+
+#[test]
+fn order_preserve_unknown_after_all_known_anchor() {
+    // Unknown trailing all known: anchor == known count; it stays after the
+    // ranked known block, unnamed last.
+    let spec = OrderSpec {
+        known: &["a", "b"],
+        placement: MissingPlacement::Preserve,
+        missing_order: MissingOrder::Source,
+    };
+    let rows = vec![Row("b", 1), Row("a", 2), Row("zzz", 3), Row("", 4)];
+    // known rank a,b; zz anchor 2 (after both known); unnamed last.
+    assert_eq!(run(rows, &spec), vec!["a:2", "b:1", "zzz:3", ":4"]);
+}
+
+#[test]
+fn order_preserve_unknown_before_first_known_stays_first() {
+    // Leading unknown has anchor 0 and must remain before the ranked known
+    // entries; it is not moved to a tail block.
+    let spec = OrderSpec {
+        known: &["a", "b"],
+        placement: MissingPlacement::Preserve,
+        missing_order: MissingOrder::Source,
+    };
+    let rows = vec![Row("lead", 1), Row("b", 2), Row("a", 3)];
+    assert_eq!(run(rows, &spec), vec!["lead:1", "a:3", "b:2"]);
+}
+
+#[test]
+fn order_preserve_ignores_alphabetic_and_keeps_source() {
+    // Preserve fixes unknown entries to source neighborhoods; Alphabetic is
+    // incompatible and must be ignored (no sort, no panic).
+    let spec = OrderSpec {
+        known: &["a"],
+        placement: MissingPlacement::Preserve,
+        missing_order: MissingOrder::Alphabetic,
+    };
+    let rows = vec![Row("zeta", 1), Row("a", 2), Row("alpha", 3)];
+    // zeta anchor 0, a known, alpha anchor 1 (after a in source). Preserve
+    // merge keeps source neighborhoods regardless of alphabetic request.
+    assert_eq!(run(rows, &spec), vec!["zeta:1", "a:2", "alpha:3"]);
+}
+
+#[test]
+fn order_stable_for_equal_rank_and_missing() {
+    // Equal keys cannot occur for distinct known names, but unknown named
+    // entries are all "missing" and must keep source order under Source.
+    let spec = OrderSpec {
+        known: &["a"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Source,
+    };
+    let rows = vec![Row("a", 1), Row("same", 2), Row("same", 3), Row("same", 4)];
+    assert_eq!(run(rows, &spec), vec!["a:1", "same:2", "same:3", "same:4"]);
+}
+
+#[test]
+fn ordering_rules_exact_match_then_wildcard_then_bridge() {
+    use s_expr_core::OrderingRules;
+
+    // Exact row wins over wildcard regardless of table order.
+    static RULES_ROWS: &[(&str, OrderSpec)] = &[
+        (
+            "*",
+            OrderSpec {
+                known: &["w"],
+                placement: MissingPlacement::Head,
+                missing_order: MissingOrder::Source,
+            },
+        ),
+        (
+            "form",
+            OrderSpec {
+                known: &["x"],
+                placement: MissingPlacement::Tail,
+                missing_order: MissingOrder::Source,
+            },
+        ),
+    ];
+    let rules = OrderingRules {
+        orders: RULES_ROWS,
+        ..OrderingRules::default()
+    };
+    let got = rules.order_for("form").expect("exact or wildcard");
+    assert_eq!(got.known, &["x"]);
+
+    // No exact row: wildcard applies.
+    let got = rules.order_for("other").expect("wildcard");
+    assert_eq!(got.known, &["w"]);
+    assert_eq!(got.placement, MissingPlacement::Head);
+
+    // No orders at all: deprecated option_order bridge yields tail/source.
+    #[allow(deprecated)]
+    let bridged = OrderingRules {
+        option_order: &[("legacy", &["first", "second"])],
+        ..OrderingRules::default()
+    };
+    let got = bridged.order_for("legacy").expect("bridge");
+    assert_eq!(got.known, &["first", "second"]);
+    assert_eq!(got.placement, MissingPlacement::Tail);
+    assert_eq!(got.missing_order, MissingOrder::Source);
+    assert!(bridged.order_for("absent").is_none());
+}
+
 #[cfg(feature = "json")]
 #[test]
 fn json_brace_list_error_names_tag() {
