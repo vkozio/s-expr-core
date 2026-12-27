@@ -152,11 +152,59 @@ impl Classes {
     }
 }
 
+/// Where entries whose name is absent from an [`OrderSpec`] reference list
+/// are placed relative to the known entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissingPlacement {
+    /// Missing named entries follow all known entries.
+    #[default]
+    Tail,
+    /// Missing named entries precede all known entries.
+    Head,
+    /// Known entries are ranked; missing named entries keep their source
+    /// neighborhood and are merged back at their source anchor.
+    Preserve,
+}
+
+/// Order of missing named entries relative to one another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissingOrder {
+    /// Keep original source order (stable).
+    #[default]
+    Source,
+    /// Sort by name, byte-wise lexicographic and case-sensitive.
+    Alphabetic,
+}
+
+/// Declarative ordering policy for the named entries of one form.
+///
+/// `known` is the reference order: each known name receives its position as
+/// a rank. Names absent from `known` are the missing set; `placement` and
+/// `missing_order` decide where that block goes and how it is ordered. Entries
+/// with no name (body atoms, tag entries) are unnamed and always stay last in
+/// source order; they are never sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OrderSpec {
+    /// Reference order of known names. First occurrence wins if duplicated.
+    pub known: &'static [&'static str],
+    /// Placement of unknown named entries relative to known entries.
+    pub placement: MissingPlacement,
+    /// Order of unknown named entries inside their block. Ignored when
+    /// `placement` is [`MissingPlacement::Preserve`].
+    pub missing_order: MissingOrder,
+}
+
 /// Per-head option ordering and top-level import sorting rules.
 #[derive(Debug, Clone, Default)]
 pub struct OrderingRules {
-    /// `(head, ordered option keyword names)` pairs. Options not listed keep
-    /// their relative source order and follow listed ones.
+    /// `(head, specification)` rows. First exact match wins; `"*"` matches any
+    /// head. A row activates ordering for that head; heads without a row are
+    /// not reordered.
+    pub orders: &'static [(&'static str, OrderSpec)],
+    /// Deprecated interim shape: `(head, ordered names)`. Used only as a
+    /// fallback when `orders` has no row for a head, translated to a tail/
+    /// source [`OrderSpec`]. Removed in the next minor release.
+    #[deprecated(note = "use OrderingRules.orders with OrderSpec; bridge removed next minor")]
     pub option_order: &'static [(&'static str, &'static [&'static str])],
     /// Sort contiguous top-level `import` runs by imported name. Default
     /// `false`; consumers with an import form opt in.
@@ -164,13 +212,175 @@ pub struct OrderingRules {
 }
 
 impl OrderingRules {
-    /// The configured order list for `head`, if any.
-    pub fn order_for(&self, head: &str) -> Option<&'static [&'static str]> {
-        self.option_order
+    /// The configured [`OrderSpec`] for `head`, if any. Exact `orders` rows
+    /// win; otherwise the deprecated `option_order` bridge is translated.
+    pub fn order_for(&self, head: &str) -> Option<OrderSpec> {
+        if let Some((_, spec)) = self.orders.iter().find(|(h, _)| *h == head || *h == "*") {
+            return Some(*spec);
+        }
+        #[allow(deprecated)]
+        let legacy = self
+            .option_order
             .iter()
             .find(|(h, _)| *h == head)
-            .map(|(_, order)| *order)
+            .map(|(_, order)| OrderSpec {
+                known: order,
+                placement: MissingPlacement::Tail,
+                missing_order: MissingOrder::Source,
+            });
+        legacy
     }
+}
+
+/// Reorder a slice of named entries according to `spec`.
+///
+/// `name_of` returns the option/entry name, or `None` for an unnamed entry.
+/// The sort is stable. See [`OrderSpec`] for the three entry classes and the
+/// preserve-merge semantics.
+pub fn order_entries<'n, T: Clone>(
+    entries: &mut [T],
+    name_of: impl for<'a> Fn(&'a T) -> Option<&'n str>,
+    spec: &OrderSpec,
+) {
+    if spec.known.is_empty() {
+        // No reference list: every named entry is missing. Placement is
+        // meaningless; only the missing order applies. Unnamed stay in place.
+        if spec.missing_order == MissingOrder::Alphabetic {
+            entries.sort_by(|a, b| match (name_of(a), name_of(b)) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        return;
+    }
+
+    let rank = |name: &str| -> Option<usize> { spec.known.iter().position(|k| *k == name) };
+
+    // Classify each entry. Known carry their rank; unknown named and unnamed
+    // are kept as the "other" sequence with a source anchor (number of known
+    // entries preceding them in the original order).
+    struct Other {
+        index: usize,
+        anchor: usize,
+        named: bool,
+    }
+
+    let mut known_seen = 0usize;
+    let mut others: Vec<Other> = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let is_known = match name_of(entry) {
+            Some(name) => rank(name).is_some(),
+            None => false,
+        };
+        if is_known {
+            known_seen += 1;
+        } else {
+            let named = name_of(entry).is_some();
+            others.push(Other {
+                index: i,
+                anchor: known_seen,
+                named,
+            });
+        }
+    }
+
+    // Build the desired order of original indices.
+    let known_count = known_seen;
+    let mut result_idx: Vec<usize> = Vec::with_capacity(entries.len());
+
+    // Known indices sorted by rank, stable on ties (duplicate ranks do not
+    // occur because known names are unique; first occurrence wins).
+    let mut known_idx: Vec<usize> = (0..entries.len())
+        .filter(|&i| name_of(&entries[i]).and_then(rank).is_some())
+        .collect();
+    known_idx.sort_by(|&a, &b| {
+        let ra = name_of(&entries[a]).and_then(rank).unwrap_or(0);
+        let rb = name_of(&entries[b]).and_then(rank).unwrap_or(0);
+        ra.cmp(&rb)
+    });
+
+    // Unknown named and unnamed, in source order, optionally alphabetic for
+    // the named missing block.
+    let mut missing_named: Vec<usize> =
+        others.iter().filter(|o| o.named).map(|o| o.index).collect();
+    if spec.placement != MissingPlacement::Preserve
+        && spec.missing_order == MissingOrder::Alphabetic
+    {
+        missing_named.sort_by(|&a, &b| {
+            let na = name_of(&entries[a]).unwrap_or("");
+            let nb = name_of(&entries[b]).unwrap_or("");
+            na.cmp(nb)
+        });
+    }
+    let unnamed: Vec<usize> = others
+        .iter()
+        .filter(|o| !o.named)
+        .map(|o| o.index)
+        .collect();
+
+    match spec.placement {
+        MissingPlacement::Tail => {
+            result_idx.extend(known_idx);
+            result_idx.extend(missing_named);
+            result_idx.extend(unnamed);
+        }
+        MissingPlacement::Head => {
+            result_idx.extend(missing_named);
+            result_idx.extend(known_idx);
+            result_idx.extend(unnamed);
+        }
+        MissingPlacement::Preserve => {
+            // Anchor merge: walk source order; emit known in rank order, and
+            // re-insert each other entry at the anchor (known-before count).
+            // We reconstruct by iterating anchors 0..=known_count and, at each
+            // anchor, emitting the next ranked known then the others anchored
+            // there.
+            let mut other_by_anchor: Vec<Vec<usize>> =
+                (0..=known_count).map(|_| Vec::new()).collect();
+            for o in &others {
+                other_by_anchor[o.anchor].push(o.index);
+            }
+            let mut known_iter = known_idx.into_iter();
+            for (anchor, anchored) in other_by_anchor.iter_mut().enumerate() {
+                if anchor > 0 {
+                    if let Some(k) = known_iter.next() {
+                        result_idx.push(k);
+                    }
+                }
+                // `others` is in source order, so indices within an anchor are
+                // already ascending; sort_by_key makes the invariant explicit.
+                anchored.sort_by_key(|&i| i);
+                result_idx.extend(anchored.iter().copied());
+            }
+        }
+    }
+
+    // Apply the permutation. `result_idx` is a permutation of `0..len`, so the
+    // source vector has every element exactly once. Clone is required because
+    // a borrowed slice cannot be moved out element-wise without unsafe.
+    debug_assert_eq!(result_idx.len(), entries.len());
+    debug_assert!(is_permutation(&result_idx, entries.len()));
+    let original: Vec<T> = entries.to_vec();
+    for (dest, &src) in result_idx.iter().enumerate() {
+        entries[dest] = original[src].clone();
+    }
+}
+
+/// Whether `perm` contains every index `0..n` exactly once.
+fn is_permutation(perm: &[usize], n: usize) -> bool {
+    if perm.len() != n {
+        return false;
+    }
+    let mut seen = vec![false; n];
+    for &i in perm {
+        if i >= n || seen[i] {
+            return false;
+        }
+        seen[i] = true;
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -274,14 +484,28 @@ pub enum ValueBreak {
     Never,
 }
 
-/// One data-driven break rule for the value list of a `(parent head, keyword)`
-/// option.
+/// Render family for a value list once the printer lays it out across lines.
 ///
-/// `parent_head` or `keyword` may be `"*"` to wildcard that side. When the
-/// value list breaks, the generic printer lays it out one entry per line with
-/// normal comment attachment. Distinct render families (pair runs, modifier
-/// headers) are a separate printer-sink extension and are not part of this
-/// data rule.
+/// This is vocabulary-free: it describes structure, not a consumer form. The
+/// generic machine owns the actual printing for each family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValueLayout {
+    /// Generic keyword/value entry printing.
+    #[default]
+    Entries,
+    /// Every child after the header is its own indented line.
+    Items,
+    /// Children are read as consecutive two-node groups; a leading tag/at
+    /// marker may start a group. One group prints per line when broken.
+    Pairs,
+}
+
+/// One data-driven break and layout rule for the value list of a
+/// `(parent head, keyword)` option.
+///
+/// `parent_head` or `keyword` may be `"*"` to wildcard that side. `break_rule`
+/// decides whether the value list is forced to break; `layout` selects the
+/// generic render family used once it breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueContextRule {
     /// Head symbol of the enclosing form, or `"*"` for any head.
@@ -290,6 +514,50 @@ pub struct ValueContextRule {
     pub keyword: &'static str,
     /// Break policy for the value list.
     pub break_rule: ValueBreak,
+    /// Render family for the broken value list.
+    pub layout: ValueLayout,
+}
+
+impl ValueContextRule {
+    /// Create a context rule with the generic [`ValueLayout::Entries`] layout.
+    pub const fn new(
+        parent_head: &'static str,
+        keyword: &'static str,
+        break_rule: ValueBreak,
+    ) -> Self {
+        Self {
+            parent_head,
+            keyword,
+            break_rule,
+            layout: ValueLayout::Entries,
+        }
+    }
+
+    /// Set the render family. Const builder for static table literals.
+    pub const fn with_layout(mut self, layout: ValueLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+}
+
+/// Modifier-header layout decision for one list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModifierLayout {
+    /// Generic header plus entries.
+    #[default]
+    Default,
+    /// Modifiers stay on the header line while it fits; when it does not, the
+    /// first `modifier_count` modifiers break onto their own lines.
+    Auto {
+        /// Number of leading modifier children the form may carry.
+        modifier_count: usize,
+    },
+    /// The first `modifier_count` modifiers always print on their own lines
+    /// after the head line, regardless of width.
+    BreakBeforeHeader {
+        /// Number of leading modifier children the form may carry.
+        modifier_count: usize,
+    },
 }
 
 /// Optional pure layout policy.
@@ -331,6 +599,17 @@ pub trait LayoutHooks: Sync {
     /// (this suppresses the generic structural guess for that clause).
     fn write_body_clause(&self, _write_head: &str, _clause_head: &str) -> ClauseBody {
         ClauseBody::Generic
+    }
+
+    /// Decide modifier-header layout for a list. The default is
+    /// [`ModifierLayout::Default`] (generic header and entries). Return
+    /// [`ModifierLayout::Auto`] or [`ModifierLayout::BreakBeforeHeader`] with
+    /// the leading modifier count to break modifiers onto their own lines.
+    ///
+    /// Applied before [`Self::header_range`]: modifier tokens are removed from
+    /// the header extent before the remaining header range is resolved.
+    fn modifier_layout(&self, _ctx: &LayoutCtx<'_>) -> ModifierLayout {
+        ModifierLayout::Default
     }
 }
 
@@ -390,6 +669,8 @@ impl LangTables {
                 pair_list_keywords: &[],
             },
             ordering: OrderingRules {
+                orders: &[],
+                #[allow(deprecated)]
                 option_order: &[],
                 sort_imports: false,
             },

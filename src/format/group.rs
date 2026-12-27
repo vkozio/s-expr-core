@@ -14,6 +14,7 @@ use super::*;
 /// One logical item in an option/body run. Keyword/value pairs are two nodes,
 /// bare flags one node, variadic options a keyword plus several value nodes,
 /// and `@tag expr` pairs two nodes.
+#[derive(Clone)]
 enum Entry {
     Single(usize),
     Flag(usize),
@@ -151,21 +152,18 @@ fn build_entries(lang: &LangTables, head: &str, children: &[Node], start: usize)
         j += 1;
     }
 
-    if let Some(order) = lang.ordering.order_for(head) {
-        sort_entries_by(&mut entries, children, order);
+    if let Some(spec) = lang.ordering.order_for(head) {
+        sort_entries_by(&mut entries, children, &spec);
     }
 
     entries
 }
 
-fn sort_entries_by(entries: &mut [Entry], children: &[Node], order: &[&str]) {
-    if order.is_empty() {
+fn sort_entries_by(entries: &mut [Entry], children: &[Node], spec: &OrderSpec) {
+    if spec.known.is_empty() && spec.missing_order != MissingOrder::Alphabetic {
         return;
     }
-    entries.sort_by_key(|entry| match entry.sort_key(children) {
-        Some(kw) => order.iter().position(|o| *o == kw).unwrap_or(order.len()),
-        None => order.len() + 1,
-    });
+    order_entries(entries, |entry| entry.sort_key(children), spec);
 }
 
 // ---------------------------------------------------------------------------

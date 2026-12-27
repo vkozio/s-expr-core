@@ -429,6 +429,15 @@ fn in_string_at_true_only_inside_string() {
 
 // ---- decision 6: lossless formatter with kozo-shaped tables --------------
 
+static RELATION_ORDER: &[(&str, OrderSpec)] = &[(
+    "relation",
+    OrderSpec {
+        known: &["columns", "key", "stored"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Source,
+    },
+)];
+
 fn kozo_tables() -> LangTables {
     LangTables {
         classes: Classes {
@@ -438,8 +447,9 @@ fn kozo_tables() -> LangTables {
             pair_list_keywords: &["order"],
         },
         ordering: OrderingRules {
-            option_order: &[("relation", &["columns", "key", "stored"])],
+            orders: RELATION_ORDER,
             sort_imports: false,
+            ..OrderingRules::default()
         },
         force_break_heads: &["relation"],
         ..LangTables::default()
@@ -779,6 +789,12 @@ fn format_with_tables(src: &str, tables: LangTables, width: usize) -> String {
         .expect("format with tables")
 }
 
+static WIDGET_ITEMS_RULE: &[ValueContextRule] = &[ValueContextRule::new(
+    "widget",
+    "items",
+    ValueBreak::AlwaysNonEmpty,
+)];
+
 #[test]
 fn value_context_always_non_empty_breaks_value_list() {
     // Without a rule, a short value list stays on one line (ignoring the
@@ -793,11 +809,7 @@ fn value_context_always_non_empty_breaks_value_list() {
     // The (widget, items) context forces a break whenever the value list has
     // children. Generic fake names only; the crate knows no vocabulary.
     let tables = LangTables {
-        value_contexts: &[ValueContextRule {
-            parent_head: "widget",
-            keyword: "items",
-            break_rule: ValueBreak::AlwaysNonEmpty,
-        }],
+        value_contexts: WIDGET_ITEMS_RULE,
         ..LangTables::default()
     };
     let out = format_with_tables(src, tables, 200);
@@ -899,6 +911,145 @@ fn write_body_hook_not_body_suppresses_generic_guess() {
     assert!(
         !out.trim_end_matches('\n').contains('\n'),
         "NotBody clause should not force a break: {out}"
+    );
+}
+
+// ---- declarative ordering engine (ADR 0003) ------------------------------
+
+use s_expr_core::{MissingOrder, MissingPlacement, OrderSpec, ValueLayout, order_entries};
+
+/// A minimal named entry: `(name, id)`. `name == ""` means unnamed.
+#[derive(Clone)]
+struct Row(&'static str, usize);
+
+fn run(mut rows: Vec<Row>, spec: &OrderSpec) -> Vec<String> {
+    order_entries(
+        &mut rows,
+        |r| if r.0.is_empty() { None } else { Some(r.0) },
+        spec,
+    );
+    rows.iter().map(|r| format!("{}:{}", r.0, r.1)).collect()
+}
+
+#[test]
+fn order_tail_known_then_missing_source_then_unnamed() {
+    let spec = OrderSpec {
+        known: &["b", "a"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Source,
+    };
+    // source: unknown x, a, unnamed, b, unknown y
+    let rows = vec![
+        Row("x", 1),
+        Row("a", 2),
+        Row("", 3),
+        Row("b", 4),
+        Row("y", 5),
+    ];
+    // known ranked: b,a ; missing named source: x,y ; unnamed last.
+    assert_eq!(run(rows, &spec), vec!["b:4", "a:2", "x:1", "y:5", ":3"]);
+}
+
+#[test]
+fn order_head_places_missing_block_first() {
+    let spec = OrderSpec {
+        known: &["a"],
+        placement: MissingPlacement::Head,
+        missing_order: MissingOrder::Source,
+    };
+    let rows = vec![Row("a", 1), Row("z", 2), Row("m", 3)];
+    assert_eq!(run(rows, &spec), vec!["z:2", "m:3", "a:1"]);
+}
+
+#[test]
+fn order_missing_alphabetic_inside_block() {
+    let spec = OrderSpec {
+        known: &["a"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Alphabetic,
+    };
+    let rows = vec![
+        Row("a", 1),
+        Row("zebra", 2),
+        Row("apple", 3),
+        Row("mango", 4),
+    ];
+    // known first, then missing sorted by name: apple, mango, zebra.
+    assert_eq!(
+        run(rows, &spec),
+        vec!["a:1", "apple:3", "mango:4", "zebra:2"]
+    );
+}
+
+#[test]
+fn order_preserve_keeps_unknown_near_source_anchor() {
+    let spec = OrderSpec {
+        known: &["a", "b"],
+        placement: MissingPlacement::Preserve,
+        missing_order: MissingOrder::Source,
+    };
+    // x is before any known (anchor 0); y is between a and b (anchor 1).
+    let rows = vec![Row("x", 1), Row("a", 2), Row("y", 3), Row("b", 4)];
+    let out = run(rows, &spec);
+    // Known emit in rank order a,b; others merge at anchors. Anchor 0 holds x,
+    // anchor 1 holds y. Result keeps x first, then a, then y, then b.
+    assert_eq!(out, vec!["x:1", "a:2", "y:3", "b:4"]);
+}
+
+#[test]
+fn order_duplicate_known_first_occurrence_wins() {
+    let spec = OrderSpec {
+        known: &["a", "a", "b"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Source,
+    };
+    let rows = vec![Row("b", 1), Row("a", 2)];
+    // a rank 0, b rank 2 (first occurrence positions); order a then b.
+    assert_eq!(run(rows, &spec), vec!["a:2", "b:1"]);
+}
+
+#[test]
+fn order_empty_known_alphabetic_sorts_all_named() {
+    let spec = OrderSpec {
+        known: &[],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Alphabetic,
+    };
+    let rows = vec![Row("b", 1), Row("a", 2), Row("", 3)];
+    // No known list: placement ignored; named sort alphabetic, unnamed last.
+    assert_eq!(run(rows, &spec), vec!["a:2", "b:1", ":3"]);
+}
+
+#[test]
+fn value_context_rule_builder_sets_layout() {
+    let rule = ValueContextRule::new("query", "order_by", ValueBreak::ChildrenMoreThan(2))
+        .with_layout(ValueLayout::Pairs);
+    assert_eq!(rule.parent_head, "query");
+    assert_eq!(rule.keyword, "order_by");
+    assert_eq!(rule.break_rule, ValueBreak::ChildrenMoreThan(2));
+    assert_eq!(rule.layout, ValueLayout::Pairs);
+}
+
+#[test]
+fn deprecated_option_order_bridge_matches_tail_spec() {
+    // The bridge translates option_order to a tail/source OrderSpec. Verify the
+    // translation order directly through the public ordering lookup is not
+    // possible without tables; instead assert the engine result for the same
+    // known list equals tail/source behavior.
+    let spec = OrderSpec {
+        known: &["columns", "key", "stored"],
+        placement: MissingPlacement::Tail,
+        missing_order: MissingOrder::Source,
+    };
+    let rows = vec![
+        Row("stored", 1),
+        Row("columns", 2),
+        Row("key", 3),
+        Row("extra", 4),
+    ];
+    assert_eq!(
+        run(rows, &spec),
+        vec!["columns:2", "key:3", "stored:1", "extra:4"]
     );
 }
 

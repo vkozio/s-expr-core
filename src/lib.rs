@@ -24,7 +24,9 @@ pub use crate::dialect::DialectConfig;
 pub use crate::error::{ErrorDetails, LimitKind, ParseError, ParseErrorCode};
 pub use crate::format::{
     BreakRule, Classes, ClauseBody, FormatConfig, HeaderRange, LangTables, LayoutCtx, LayoutHooks,
-    LineEnding, OrderingRules, ValueBreak, ValueContextRule, format_lossless, format_lossless_with,
+    LineEnding, MissingOrder, MissingPlacement, ModifierLayout, OrderSpec, OrderingRules,
+    ValueBreak, ValueContextRule, ValueLayout, format_lossless, format_lossless_with,
+    order_entries,
 };
 pub use crate::iter::{AtomIter, ExprIter};
 #[cfg(feature = "json")]
