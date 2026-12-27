@@ -85,26 +85,6 @@ fn value_break_for(rule: &ValueBreak, val: &Node) -> bool {
     }
 }
 
-/// Whether the source text of `node` already contains a physical line break
-/// between its first and last child. This preserves an author's explicit
-/// multi-line layout for a value list even when it would fit on one line and
-/// has no comment. Returns false for atoms, empty lists, or when source spans
-/// are unavailable.
-fn source_has_line_break_between_children(source: &str, node: &Node) -> bool {
-    let Some(children) = node.as_list() else {
-        return false;
-    };
-    if children.len() < 2 {
-        return false;
-    }
-    let first = children.first().expect("checked len").span.end.byte as usize;
-    let last = children.last().expect("checked len").span.start.byte as usize;
-    if last <= first || first >= source.len() || last > source.len() {
-        return false;
-    }
-    source[first..last].contains('\n')
-}
-
 /// Count positional body clauses in a rule/query-like form.
 ///
 /// Children after the head symbol are a run of header keyword options
@@ -381,20 +361,23 @@ impl<'a> Printer<'a> {
                     return true;
                 }
                 // Consumer value-context break policy for this option value.
-                if let Some(rule) = self.lang.value_context(head, kw) {
-                    if value_break_for(&rule.break_rule, val) {
-                        return true;
-                    }
-                    // FitOrPreserveLines: an author's physical line break or a
-                    // line comment inside the value list turns on vertical
-                    // layout even when child count alone would not.
-                    if rule.break_rule == ValueBreak::FitOrPreserveLines
-                        && val.as_list().is_some()
-                        && (source_has_line_break_between_children(self.source, val)
-                            || has_breaking_comment(self.comments, val.span))
-                    {
-                        return true;
-                    }
+                if let Some(rule) = self.lang.value_context(head, kw)
+                    && value_break_for(&rule.break_rule, val)
+                {
+                    return true;
+                }
+                // A line comment inside the value list is a lossless, stable
+                // trigger: it survives rendering, so the enclosing form breaks
+                // on every pass and output stays idempotent. Physical source
+                // line breaks without a comment are intentionally not used:
+                // the generic value renderer would collapse them to a flat
+                // value inside a multi-line parent, lose the trigger, and make
+                // the next pass collapse the form. Preserve-lines needs the
+                // vertical per-child value renderer (printer-sink work);
+                // FitOrPreserveLines is currently count-free width/comment
+                // breaking.
+                if val.as_list().is_some() && has_breaking_comment(self.comments, val.span) {
+                    return true;
                 }
                 if self.must_be_multiline(val) {
                     return true;
