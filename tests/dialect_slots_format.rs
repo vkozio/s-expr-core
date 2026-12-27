@@ -1321,21 +1321,33 @@ fn fit_or_preserve_keeps_short_flat_value_on_one_line() {
     );
 }
 
-// NOTE: the vertical *rendering* of a FitOrPreserveLines value list (breaking
-// the value itself onto one child per line when the source is multi-line or
-// carries a trailing comment) is printer-sink work in the generic value
-// renderer. The break decision and data model live in the engine; the
-// attached per-child output is tracked separately. The test below pins the
-// part that is complete: child count alone does not force a short value flat.
+#[test]
+fn fit_or_preserve_breaks_when_source_already_multiline() {
+    // The author's physical line break between value children selects the
+    // one-per-line value strategy; output is idempotent.
+    let src = "(relation r :columns (\n    (a int)\n    (b int)\n  ) :stored)\n";
+    let once = format_with_tables(src, fit_tables(), 200);
+    let twice = format_with_tables(&once, fit_tables(), 200);
+    assert_eq!(once, twice, "preserve layout must be idempotent:\n{once}");
+    let a_own_line = once
+        .lines()
+        .any(|l| l.contains("(a int)") && !l.contains(":columns"));
+    assert!(a_own_line, "expected (a int) on its own line:\n{once}");
+    assert!(once.contains("(b int)"), "children preserved:\n{once}");
+}
 
 #[test]
-fn fit_or_preserve_preserves_existing_line_break_decision_is_data() {
-    // The policy is constructible and exposed; preserve/comment detection is
-    // wired into multiline analysis. This only pins that the rule is accepted
-    // and does not force count-based breaking; full rendering is printer-sink.
-    let rule = ValueContextRule::new("relation", "columns", ValueBreak::FitOrPreserveLines);
-    assert_eq!(rule.break_rule, ValueBreak::FitOrPreserveLines);
-    let src = "(relation r :columns ((a int) (b int)) :stored)\n";
-    let out = format_with_tables(src, fit_tables(), 200);
-    assert!(out.contains(":columns"), "formats: {out}");
+fn fit_or_preserve_trailing_comment_keeps_child_line_and_breaks() {
+    // A trailing line comment after a value child forces vertical layout and
+    // stays attached to that child's line, not moved to the closing paren.
+    let src = "(relation r :columns ((a int) ; col a\n (b int)) :stored)\n";
+    let once = format_with_tables(src, fit_tables(), 200);
+    let twice = format_with_tables(&once, fit_tables(), 200);
+    assert_eq!(once, twice, "comment layout must be idempotent:\n{once}");
+    assert!(once.contains("; col a"), "comment preserved:\n{once}");
+    let comment_line = once.lines().find(|l| l.contains("; col a")).unwrap_or("");
+    assert!(
+        comment_line.contains("(a int)"),
+        "comment should stay on the (a int) line: {comment_line}\nfull:\n{once}"
+    );
 }

@@ -68,6 +68,32 @@ fn atom_text(node: &Node) -> Option<&str> {
     }
 }
 
+/// Whether the source of a list node has a physical line break between its
+/// first and last child. Marks an author's explicit multi-line value mode.
+fn source_has_line_break_between_children(source: &str, node: &Node) -> bool {
+    let Some(children) = node.as_list() else {
+        return false;
+    };
+    if children.len() < 2 {
+        return false;
+    }
+    let first = children.first().expect("checked len").span.end.byte as usize;
+    let last = children.last().expect("checked len").span.start.byte as usize;
+    if last <= first || first >= source.len() || last > source.len() {
+        return false;
+    }
+    source[first..last].contains('\n')
+}
+
+/// A value list is an anonymous list whose first child is itself a list:
+/// `((a int) (b int))` is the value of `:columns`, unlike a named form
+/// `(relation ...)` whose first child is the head symbol.
+fn is_anonymous_value_list(node: &Node) -> bool {
+    node.as_list()
+        .and_then(|c| c.first())
+        .is_some_and(|first| first.as_list().is_some())
+}
+
 /// Evaluate a consumer value-context break policy against a value node.
 fn value_break_for(rule: &ValueBreak, val: &Node) -> bool {
     let Some(children) = val.as_list() else {
@@ -311,6 +337,17 @@ impl<'a> Printer<'a> {
             return true;
         }
 
+        // Anonymous value list (`:columns ((a int) (b int))`): preserve an
+        // explicit multi-line source layout or a trailing comment by breaking
+        // the value vertically. The vertical value renderer keeps the breaks,
+        // so this is idempotent, unlike breaking only the enclosing named form.
+        if is_anonymous_value_list(node)
+            && (source_has_line_break_between_children(self.source, node)
+                || has_breaking_comment(self.comments, node.span))
+        {
+            return true;
+        }
+
         let head = ctx.head;
 
         if self.lang.is_forced_break_head(head) {
@@ -550,16 +587,113 @@ impl<'a> Printer<'a> {
             Expr::Atom(_) => self.out.push_str(slice(self.source, node.span)),
             Expr::Error(t) => self.out.push_str(t),
             Expr::List(_, children) => {
-                if !self.must_be_multiline(node) {
+                let force_multi = self.must_be_multiline(node);
+                if !force_multi {
                     let flat = self.render_flat(node);
                     if self.fits_current_line(&flat) {
                         self.out.push_str(&flat);
                         return;
                     }
                 }
-                self.print_list_multiline(node, children, depth);
+                // Anonymous value lists (`:columns ((a int) (b int))`) use the
+                // composable one-item-per-line value strategy, not the named
+                // form header/entry strategy. This is what keeps an explicit
+                // multi-line value or a trailing child comment stable.
+                if is_anonymous_value_list(node) {
+                    self.print_value_vertical(node, children, depth);
+                } else {
+                    self.print_list_multiline(node, children, depth);
+                }
             }
         }
+    }
+
+    /// One-item-per-line strategy for an anonymous option value list.
+    ///
+    /// Prints the opening bracket on the current line (after the option key),
+    /// each child on its own indented line with its trailing line comment, and
+    /// the closing bracket at `depth`. Leading/footer comments are preserved.
+    /// This is a reusable layout strategy; named forms use
+    /// [`Self::print_list_multiline`] instead.
+    fn print_value_vertical(&mut self, node: &Node, children: &[Node], depth: usize) {
+        let (open, close) = match &node.expr {
+            Expr::List(kind, _) => ((*kind).open_char(), (*kind).close_char()),
+            _ => ('(', ')'),
+        };
+        let inner = comments_strictly_inside(self.comments, node.span);
+
+        self.out.push(open);
+
+        if children.is_empty() {
+            for c in inner.iter() {
+                self.push_newlines(1);
+                self.print_comment_line(c.id, depth + 1);
+            }
+            self.push_newlines(1);
+            self.push_indent(depth);
+            self.out.push(close);
+            return;
+        }
+
+        // Comments are ordered by source position. Walk children and emit the
+        // comments that fall before/between/after them, matching the flat
+        // renderer's attachment but with line breaks instead of spaces.
+        let mut ci = 0usize;
+        for (i, child) in children.iter().enumerate() {
+            let child_start = child.span.start.byte as usize;
+            let child_end = child.span.end.byte as usize;
+
+            // Comments before this child (leading for the first, or orphaned).
+            let mut before = Vec::new();
+            while ci < inner.len() && inner[ci].start < child_start {
+                before.push(ci);
+                ci += 1;
+            }
+            for idx in before {
+                self.push_newlines(1);
+                self.print_comment_line(inner[idx].id, depth + 1);
+            }
+
+            self.push_newlines(1);
+            self.push_indent(depth + 1);
+            self.print_attached(child, depth + 1);
+
+            // Comments inside this child's span are printed by its own
+            // renderer; skip past them. Comments in the gap after this child
+            // (before the next child starts) are trailing line comments.
+            while ci < inner.len() && inner[ci].start < child_end {
+                ci += 1;
+            }
+            let next_start = children
+                .get(i + 1)
+                .map(|n| n.span.start.byte as usize)
+                .unwrap_or(node.span.end.byte as usize);
+            let mut trailing = Vec::new();
+            while ci < inner.len() && inner[ci].start < next_start {
+                trailing.push(ci);
+                ci += 1;
+            }
+            for idx in trailing {
+                if inner[idx].full_line {
+                    self.push_newlines(1);
+                    self.print_comment_line(inner[idx].id, depth + 1);
+                } else {
+                    self.print_comment_inline(inner[idx].id);
+                }
+            }
+        }
+
+        // Footer comments after the last child.
+        while ci < inner.len() {
+            let idx = ci;
+            ci += 1;
+            self.push_newlines(1);
+            self.print_comment_line(inner[idx].id, depth + 1);
+        }
+
+        self.push_newlines(1);
+        self.push_indent(depth);
+        self.out.push(close);
     }
 
     fn print_list_multiline(&mut self, node: &Node, children: &[Node], depth: usize) {
