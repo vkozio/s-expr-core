@@ -589,7 +589,10 @@ impl<'a> Printer<'a> {
         let mut j = 0usize;
         while j < children.len() {
             if keyword_name(&children[j]).is_some()
-                && !self.lang.classes.is_flag(keyword_name(&children[j]).unwrap_or(""))
+                && !self
+                    .lang
+                    .classes
+                    .is_flag(keyword_name(&children[j]).unwrap_or(""))
                 && j + 1 < children.len()
             {
                 let val = &children[j + 1];
@@ -647,6 +650,70 @@ impl<'a> Printer<'a> {
             return false;
         }
         self.source[start..end].contains('\n')
+    }
+
+    /// Whether some reason other than the option-count threshold forces this
+    /// form multiline. Mirrors the hard checks in `must_be_multiline`:
+    /// consumer hooks, breaking comments, anonymous value lists with author
+    /// breaks, forced-break and body-clause heads, explicit write bodies,
+    /// author breaks between options, child-count limits, and descendant
+    /// forced breaks. The count check itself is excluded: it is the soft
+    /// hint the caller may still render flat when the form fits.
+    fn has_hard_break_reason(&self, node: &Node, children: &[Node], head: &str) -> bool {
+        if let Some(hooks) = self.lang.hooks
+            && matches!(
+                hooks.break_decision(&self.layout_ctx(node, children)),
+                BreakRule::ForceMultiLine
+            )
+        {
+            return true;
+        }
+        if self.lang.classes.is_write_form(head)
+            && self.write_form_has_explicit_body(head, children)
+        {
+            return true;
+        }
+        if has_breaking_comment(self.comments, node.span) {
+            return true;
+        }
+        if is_anonymous_value_list(node)
+            && (source_has_line_break_between_children(self.source, node)
+                || has_breaking_comment(self.comments, node.span))
+        {
+            return true;
+        }
+        if self.lang.is_forced_break_head(head) {
+            return true;
+        }
+        if self.lang.is_body_clause_head(head) && count_body_clauses(children) > 1 {
+            return true;
+        }
+        if self.preserve_author_breaks(head) && self.source_break_after_header(node, children) {
+            return true;
+        }
+        if let Some(n) = self.lang.children_above(head)
+            && children.len() > n
+        {
+            return true;
+        }
+        let mut j = 0;
+        while j < children.len() {
+            if let Some(kw) = keyword_name(&children[j])
+                && !self.lang.classes.is_flag(kw)
+                && j + 1 < children.len()
+            {
+                if self.must_be_multiline(&children[j + 1]) {
+                    return true;
+                }
+                j += 2;
+            } else {
+                if self.must_be_multiline(&children[j]) {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        false
     }
 
     /// Whether a write form contains a body clause.
@@ -784,8 +851,10 @@ impl<'a> Printer<'a> {
                 // a short form that fits renders flat (sorted when ordered)
                 // regardless of how many options it carries. The threshold
                 // only withholds the flat rendering when the flat text would
-                // overflow the width, in which case the generic multiline
-                // printer below lays the options out one per line.
+                // overflow the width. Every other must_be_multiline reason —
+                // hooks, breaking comments, author breaks between options
+                // (A8), forced heads, body clauses, descendant breaks — stays
+                // a hard multiline decision and is never masked by the count.
                 let threshold_hit = {
                     let limit = self
                         .lang
@@ -793,13 +862,13 @@ impl<'a> Printer<'a> {
                         .unwrap_or(DEFAULT_BREAK_THRESHOLD);
                     count_keyword_options(children) >= limit
                 };
-                let force_multi = self.must_be_multiline(node) && !threshold_hit;
-                if !force_multi {
+                let hard_multi = self.must_be_multiline(node)
+                    && !(threshold_hit && !self.has_hard_break_reason(node, children, head));
+                if !hard_multi {
                     // Ordered non-write forms render flat with options in
                     // canonical order (A7). Write heads and forms without an
                     // OrderSpec return None and use source-order flat rendering.
-                    // A threshold hit still renders flat here when it fits;
-                    // when it does not fit, fall through to multiline below.
+                    // A threshold-only hit still renders flat here when it fits.
                     if let Some(sorted) = self.render_flat_sorted(node, children)
                         && (!threshold_hit || self.fits_current_line(&sorted))
                     {
@@ -810,7 +879,7 @@ impl<'a> Printer<'a> {
                     // Clean write data never breaks by width (A4): skip the
                     // fits gate and always take the flat branch. A full-line
                     // comment or an author-broken value already forced
-                    // force_multi above and is handled by the vertical paths.
+                    // hard_multi above and is handled by the vertical paths.
                     if is_clean_write || self.fits_current_line(&flat) {
                         self.out.push_str(&flat);
                         return;
@@ -1000,19 +1069,42 @@ impl<'a> Printer<'a> {
                     }
                 }
             }
-            if let Some(cid) = attached.trailing[ui] {
+            let is_last = ui + 1 == units.len();
+            if let Some(cid) = attached.trailing[ui]
+                && !(is_last && footer_will_move_trailing(&attached, ui))
+            {
                 self.print_comment_inline(cid);
             }
         }
 
-        for &cid in &attached.footer {
-            self.push_newlines(1);
-            self.print_comment_line(cid, body_depth);
+        // A trailing comment on the last unit cannot share its line with the
+        // closing bracket: the bracket would be commented out. Move that
+        // comment to the footer so it prints exactly once, on its own line.
+        let mut footer: Vec<usize> = attached.footer.clone();
+        let last_trailing = if units.is_empty() {
+            None
+        } else {
+            attached.trailing[units.len() - 1]
+        };
+        if let Some(cid) = last_trailing {
+            if !footer.contains(&cid) {
+                footer.push(cid);
+            }
         }
-
-        self.push_newlines(1);
-        self.push_indent(depth);
-        self.out.push(close);
+        // The closing bracket stays on the last unit's line (Example 3). A
+        // footer comment or a moved last-trailing comment puts it on its own
+        // following line at `depth` instead.
+        if footer.is_empty() {
+            self.out.push(close);
+        } else {
+            for &cid in &footer {
+                self.push_newlines(1);
+                self.print_comment_line(cid, body_depth);
+            }
+            self.push_newlines(1);
+            self.push_indent(depth);
+            self.out.push(close);
+        }
     }
 
     /// One-item-per-line strategy for an anonymous option value list.
@@ -1477,4 +1569,8 @@ fn attach_comments_to_entries(
         trailing,
         footer,
     }
+}
+
+fn footer_will_move_trailing(attached: &EntryComments, ui: usize) -> bool {
+    attached.trailing.get(ui).copied().flatten().is_some()
 }
