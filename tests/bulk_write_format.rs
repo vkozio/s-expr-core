@@ -282,3 +282,79 @@ fn author_break_in_clean_write_data_is_collapsed() {
     );
     assert!(out.contains(":id 1") && out.contains(":name \"x\""), "pairs preserved: {out}");
 }
+
+// ---- regression: comments inside bulk forms must not be lost -------------
+// v0.9.0 printed bulk rows through a path that never emitted comments
+// strictly inside the form; these fixtures pin lossless attachment.
+
+#[test]
+fn bulk_trailing_comment_after_row_stays_on_row_line() {
+    let src = "(insert t [1 2] ; first row\n [3 4])\n";
+    let out = assert_idempotent(src, &square_dialect(), 200, &write_tables());
+    assert!(out.contains("; first row"), "comment must survive: {out}");
+    let row_line = out.lines().find(|l| l.contains("[1 2]")).expect("row 1 line");
+    assert!(row_line.contains("; first row"), "comment stays on its row line: {out}");
+    assert!(out.contains("[3 4]"), "row 2 preserved: {out}");
+}
+
+#[test]
+fn bulk_standalone_comment_before_row_prints_on_own_line() {
+    let src = "(insert t ;; about rows\n [1 2] [3 4])\n";
+    let out = assert_idempotent(src, &square_dialect(), 200, &write_tables());
+    assert!(out.contains(";; about rows"), "comment must survive: {out}");
+    let comment_line = out.lines().find(|l| l.contains(";; about rows")).expect("comment line");
+    assert!(!comment_line.contains("[1 2]"), "standalone comment gets its own line: {out}");
+}
+
+#[test]
+fn bulk_trailing_comment_before_close_survives_as_footer() {
+    let src = "(insert t [1 2] [3 4] ; done\n)\n";
+    let out = assert_idempotent(src, &square_dialect(), 200, &write_tables());
+    assert!(out.contains("; done"), "trailing comment must survive: {out}");
+    assert!(out.contains("[1 2]") && out.contains("[3 4]"), "rows preserved: {out}");
+}
+
+#[test]
+fn bulk_comment_inside_row_is_preserved_by_row_rendering() {
+    let src = "(insert t [1 ; why\n 2] [3 4])\n";
+    let out = assert_idempotent(src, &square_dialect(), 200, &write_tables());
+    assert!(out.contains("; why"), "inner comment must survive: {out}");
+    assert!(out.contains("[3 4]"), "other row preserved: {out}");
+}
+
+// ---- regression: square values in write pairs are not bulk rows ----------
+// v0.9.0 counted every square child after the header as a row, so
+// `(insert t :v [1 2] :w [3 4])` was misread as a 2-row bulk form. The scan
+// now consumes a non-flag keyword's value child before it looks for rows.
+
+#[test]
+fn square_values_in_named_pairs_are_not_bulk_rows() {
+    let src = "(insert t :v [1 2] :w [3 4])\n";
+    let out = assert_idempotent(src, &square_dialect(), 200, &write_tables());
+    assert_eq!(
+        out.trim_end(),
+        "(insert t :v [1 2] :w [3 4])",
+        "named pairs with square values stay flat and unsplit: {out}"
+    );
+}
+
+#[test]
+fn one_square_value_after_named_pairs_does_not_trigger_bulk() {
+    let src = "(insert t :id 1 :v [9 9])\n";
+    let out = assert_idempotent(src, &square_dialect(), 200, &write_tables());
+    assert_eq!(out.trim_end(), "(insert t :id 1 :v [9 9])", "single named form: {out}");
+}
+
+#[test]
+fn bulk_rows_with_named_tail_stay_rows_with_tail_after() {
+    // Real rows plus a `:require` tail: rows print per line, tail follows in
+    // source position. This distinguishes rows from square pair values.
+    let src = "(insert t [1 2] [3 4] :require r)\n";
+    let out = assert_idempotent(src, &square_dialect(), 200, &write_tables());
+    let r1 = out.find("[1 2]").expect("row 1");
+    let r2 = out.find("[3 4]").expect("row 2");
+    let req = out.find(":require r").expect("require tail");
+    assert!(r1 < r2 && r2 < req, "rows then tail in source order: {out}");
+    let row1_line = out.lines().find(|l| l.contains("[1 2]")).expect("row1 line");
+    assert!(!row1_line.contains("[3 4]"), "rows on separate lines: {out}");
+}

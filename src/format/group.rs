@@ -97,13 +97,15 @@ fn is_anonymous_value_list(node: &Node) -> bool {
 
 /// Index range of bulk tuple rows in a write form's children, if the form is
 /// a bulk write head. Rows are square-bracket list nodes appearing after the
-/// head symbol and its optional relation/source atom. Returns `(header_end,
-/// row_indices)` where `header_end` is the child index just past the
-/// `(verb relation)` header and `row_indices` lists every square row in source
-/// order.
+/// head symbol and its optional relation/source atom, at the top level of the
+/// option run. Returns `(header_end, row_indices)` where `header_end` is the
+/// child index just past the `(verb relation)` header and `row_indices` lists
+/// every square row in source order.
 ///
 /// Recognition is restricted to write heads: a square list used as a plain
-/// value (`:v [1 2 3]`) keeps generic list rules. Named keyword pairs and
+/// value (`:v [1 2 3]`) keeps generic list rules. The scan is pair-aware: a
+/// non-flag keyword consumes one following value child, so a square list in
+/// value position is never counted as a row. Named keyword pairs and
 /// `:require`/`:tag` entries are not rows; they stay on the header line or
 /// after the rows without being dropped or reordered, so mixed invalid input
 /// remains lossless.
@@ -122,11 +124,23 @@ fn bulk_write_rows(
         header_end = 2;
     }
 
+    // Pair-aware scan: a non-flag keyword consumes the next child as its
+    // value, so a square list in value position (`:v [1 2]`) is aligned with
+    // its keyword and never counted as a bulk row.
     let mut rows = Vec::new();
-    for (i, child) in children.iter().enumerate().skip(header_end) {
-        if child.kind() == Some(BracketKind::Square) {
-            rows.push(i);
+    let mut j = header_end;
+    while j < children.len() {
+        if let Some(kw) = keyword_name(&children[j])
+            && !lang.classes.is_flag(kw)
+            && j + 1 < children.len()
+        {
+            j += 2;
+            continue;
         }
+        if children[j].kind() == Some(BracketKind::Square) {
+            rows.push(j);
+        }
+        j += 1;
     }
     if rows.is_empty() {
         return None;
@@ -377,14 +391,14 @@ impl<'a> Printer<'a> {
 
         // Clean write data (A4): a write head with no consumer-marked explicit
         // body clause never breaks by width, trailing comment length, option
-        // count, child count or descendant structure. A comment that has form
-        // content after it (a full-line comment between pairs, or an inline
-        // `;` comment followed by more children) physically requires a line
-        // break: a `;` comment runs to end of line, so following pairs cannot
-        // share its line without being commented out. Such comments take the
-        // multiline entry path, which attaches them losslessly. Only a comment
-        // trailing the final child is compatible with a flat form. An explicit
-        // Body hook decision is handled below and also breaks.
+        // count, child count or descendant structure. A line comment anywhere
+        // inside the node span physically requires a line break: a `;`
+        // comment runs to end of line, so flattening the form would comment
+        // out following tokens or the closing delimiter. Such comments take
+        // the multiline path, which attaches them losslessly. A comment after
+        // the closing delimiter is outside the node span and stays on the flat
+        // line. An explicit Body hook decision is handled below and also
+        // breaks.
         let clean_write = self.lang.classes.is_write_form(head)
             && !self.write_form_has_explicit_body(head, children);
         if clean_write {
@@ -752,9 +766,13 @@ impl<'a> Printer<'a> {
                 // Bulk write rows (A2, A3, A4): a clean write head with two or
                 // more square tuple rows prints the `(verb relation` header
                 // line, one row per line, then trailing named entries. Rows are
-                // never wrapped, however long. This fires before the flat gate
-                // and before generic multiline entry printing.
+                // never wrapped, however long. This fires before the flat gate;
+                // a breaking comment inside the form still routes through
+                // `must_be_multiline` first so the comment attaches losslessly
+                // via the bulk printer below rather than being swallowed by a
+                // flat rendering.
                 if is_clean_write
+                    && !has_breaking_comment(self.comments, node.span)
                     && let Some((header_end, rows)) = bulk_write_rows(self.lang, head, children)
                     && rows.len() >= 2
                 {
@@ -781,6 +799,16 @@ impl<'a> Printer<'a> {
                         return;
                     }
                 }
+                // A bulk form whose comments forced multiline above still
+                // prints through the bulk printer so rows stay one per line
+                // and comments attach to their units losslessly.
+                if is_clean_write
+                    && let Some((header_end, rows)) = bulk_write_rows(self.lang, head, children)
+                    && rows.len() >= 2
+                {
+                    self.print_bulk_write(node, children, depth, header_end, &rows);
+                    return;
+                }
                 // Anonymous value lists (`:columns ((a int) (b int))`) use the
                 // composable one-item-per-line value strategy, not the named
                 // form header/entry strategy. This is what keeps an explicit
@@ -804,6 +832,13 @@ impl<'a> Printer<'a> {
     /// named entries print on their own lines at the same indent, in their
     /// original position relative to the rows. A row is rendered flat with its
     /// own bracket characters and is never wrapped, however long.
+    ///
+    /// Comments are attached to row/entry units through the same
+    /// `attach_comments_to_entries` path as the generic multiline printer:
+    /// trailing comments stay on their unit's line, standalone comments print
+    /// on their own line before their unit, and comments after the last unit
+    /// print as footer lines. Comments strictly inside a child (for example
+    /// inside a row) are rendered by `render_flat` of that child.
     fn print_bulk_write(
         &mut self,
         node: &Node,
@@ -817,12 +852,93 @@ impl<'a> Printer<'a> {
             Expr::List(kind, _) => ((*kind).open_char(), (*kind).close_char()),
             _ => ('(', ')'),
         };
+        let inner = comments_strictly_inside(self.comments, node.span);
         let row_set: std::collections::HashSet<usize> = rows.iter().copied().collect();
+
+        // Group the post-header children into print units in source order: one
+        // unit per row, and one unit per named entry (keyword plus its value,
+        // or a bare child). Unit `first`/`last` are child indices so the shared
+        // comment attachment sees the same spans as the entry printer.
+        #[derive(Clone, Copy)]
+        enum Unit {
+            Row(usize),
+            Named { first: usize, last: usize },
+        }
 
         // Header line: verb, relation and any leading children before the first
         // row (there are normally none beyond the relation atom).
         let first_row = rows.first().copied().unwrap_or(header_end);
         let header_stop = first_row.max(header_end);
+
+        let mut units: Vec<Unit> = Vec::new();
+        let mut idx = header_stop;
+        while idx < children.len() {
+            if row_set.contains(&idx) {
+                units.push(Unit::Row(idx));
+                idx += 1;
+                continue;
+            }
+            let kw = keyword_name(&children[idx]);
+            let takes_value = kw.is_some_and(|name| !self.lang.classes.is_flag(name));
+            if takes_value
+                && idx + 1 < children.len()
+                && children[idx + 1].kind() != Some(BracketKind::Square)
+                && keyword_name(&children[idx + 1]).is_none()
+            {
+                units.push(Unit::Named {
+                    first: idx,
+                    last: idx + 1,
+                });
+                idx += 2;
+                continue;
+            }
+            units.push(Unit::Named {
+                first: idx,
+                last: idx,
+            });
+            idx += 1;
+        }
+
+        // Attach comments to units by source position, reusing the entry
+        // machinery: build stand-in entries whose `first_idx`/`last_idx` are
+        // the unit's real child indices (so trailing comments attach to the
+        // unit's last child), and treat header-region comments as used,
+        // exactly as `print_list_multiline` does.
+        let mut used = vec![false; inner.len()];
+        for child in &children[..header_stop] {
+            for (ci, c) in inner.iter().enumerate() {
+                if c.start >= child.span.start.byte as usize
+                    && c.start < child.span.end.byte as usize
+                {
+                    used[ci] = true;
+                }
+            }
+        }
+        let entries: Vec<Entry> = units
+            .iter()
+            .map(|u| match u {
+                Unit::Row(i) => Entry::Single(*i),
+                Unit::Named { first, last } if first != last => Entry::KwVal {
+                    kw: *first,
+                    val: *last,
+                },
+                Unit::Named { first, .. } => Entry::Single(*first),
+            })
+            .collect();
+        let attached = if entries.is_empty() {
+            EntryComments {
+                leading: Vec::new(),
+                trailing: Vec::new(),
+                footer: inner
+                    .iter()
+                    .enumerate()
+                    .filter(|(ci, _)| !used[*ci])
+                    .map(|(_, c)| c.id)
+                    .collect(),
+            }
+        } else {
+            attach_comments_to_entries(&entries, children, inner, &used, self.lines)
+        };
 
         self.out.push(open);
         for (i, child) in children[..header_stop].iter().enumerate() {
@@ -833,41 +949,48 @@ impl<'a> Printer<'a> {
             self.out.push_str(&text);
         }
 
-        // Walk the remaining children in source order, grouping a non-flag
-        // keyword with its one value node. Each row or grouped entry gets its
-        // own line.
-        let mut idx = header_stop;
-        while idx < children.len() {
-            let child = &children[idx];
+        for (ui, unit) in units.iter().enumerate() {
+            for &cid in &attached.leading[ui] {
+                self.push_newlines(1);
+                self.print_comment_line(cid, body_depth);
+            }
             self.push_newlines(1);
             self.push_indent(body_depth);
-
-            if row_set.contains(&idx) {
-                // Row: flat, never wrapped.
-                let text = self.render_flat(child);
-                self.out.push_str(&text);
-                idx += 1;
-                continue;
-            }
-
-            // Named entry. Render the keyword (or bare child), then consume its
-            // value node when this is a value-taking keyword.
-            let kw_text = self.render_flat(child);
-            self.out.push_str(&kw_text);
-            let kw = keyword_name(child);
-            let takes_value = kw.is_some_and(|name| !self.lang.classes.is_flag(name));
-            if takes_value && idx + 1 < children.len() {
-                let next = &children[idx + 1];
-                // Do not swallow a square row or another keyword as a value.
-                if next.kind() != Some(BracketKind::Square) && keyword_name(next).is_none() {
-                    self.out.push(' ');
-                    let val_text = self.render_flat(next);
-                    self.out.push_str(&val_text);
-                    idx += 2;
-                    continue;
+            match *unit {
+                Unit::Row(i) => {
+                    // A row with an internal comment or an author line break
+                    // keeps its own vertical per-child rendering at this depth;
+                    // flat rendering would put a `;` comment before the
+                    // closing bracket on the same line and comment it out.
+                    let row = &children[i];
+                    if let Some(row_children) = row.as_list()
+                        && (has_breaking_comment(self.comments, row.span)
+                            || source_has_line_break_between_children(self.source, row))
+                    {
+                        self.print_value_vertical(row, row_children, body_depth);
+                    } else {
+                        let text = self.render_flat(row);
+                        self.out.push_str(&text);
+                    }
+                }
+                Unit::Named { first, last } => {
+                    for (offset, child) in children[first..=last].iter().enumerate() {
+                        if offset > 0 {
+                            self.out.push(' ');
+                        }
+                        let text = self.render_flat(child);
+                        self.out.push_str(&text);
+                    }
                 }
             }
-            idx += 1;
+            if let Some(cid) = attached.trailing[ui] {
+                self.print_comment_inline(cid);
+            }
+        }
+
+        for &cid in &attached.footer {
+            self.push_newlines(1);
+            self.print_comment_line(cid, body_depth);
         }
 
         self.push_newlines(1);
