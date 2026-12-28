@@ -821,8 +821,11 @@ fn value_context_always_non_empty_breaks_value_list() {
 
 #[test]
 fn keyword_option_threshold_table_overrides_default() {
-    // Two keyword options: generic threshold is 5, so default stays flat;
-    // a per-head threshold of 2 forces the break.
+    // Two keyword options: generic threshold is 5, so default stays flat.
+    // A per-head threshold of 2 is a breaking hint only: at width 200 the
+    // short form fits and stays flat regardless of option count (owner
+    // ruling — a short form never breaks by count alone). At width 10 the
+    // flat text overflows and the threshold applies, so the form breaks.
     let src = "(gadget :a 1 :b 2)";
     let plain = format_with_tables(src, LangTables::default(), 200);
     assert!(
@@ -834,10 +837,15 @@ fn keyword_option_threshold_table_overrides_default() {
         break_if_keyword_options_at_least: &[("gadget", 2)],
         ..LangTables::default()
     };
-    let out = format_with_tables(src, tables, 200);
+    let fits = format_with_tables(src, tables.clone(), 200);
     assert!(
-        out.trim_end_matches('\n').contains('\n'),
-        "threshold table should force an internal break: {out}"
+        !fits.trim_end_matches('\n').contains('\n'),
+        "threshold form that fits must stay flat: {fits}"
+    );
+    let narrow = format_with_tables(src, tables, 10);
+    assert!(
+        narrow.trim_end_matches('\n').contains('\n'),
+        "threshold form that overflows must break: {narrow}"
     );
 }
 

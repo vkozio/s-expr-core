@@ -96,6 +96,24 @@ fn ordered_write_tables() -> LangTables {
         ..LangTables::default()
     }
 }
+fn threshold_tables() -> LangTables {
+    static ORD: &[(&str, OrderSpec)] = &[(
+        "decl",
+        OrderSpec {
+            known: &["alpha", "beta", "gamma"],
+            placement: MissingPlacement::Tail,
+            missing_order: MissingOrder::Source,
+        },
+    )];
+    LangTables {
+        ordering: OrderingRules {
+            orders: ORD,
+            ..OrderingRules::default()
+        },
+        break_if_keyword_options_at_least: &[("decl", 3)],
+        ..LangTables::default()
+    }
+}
 
 // ---- step 2 / A7: flat forms sort options -------------------------------
 
@@ -115,6 +133,39 @@ fn flat_relation_sorts_options_in_canonical_order() {
         !out.trim_end_matches('\n').contains('\n'),
         "ordered short form should stay flat: {out}"
     );
+}
+
+#[test]
+fn threshold_hit_short_form_stays_flat_when_it_fits() {
+    // Owner ruling: a short form never breaks by option count alone. Three
+    // options meet the threshold, the flat text (53 chars) fits width 80, so
+    // the form stays on one line and options sort canonically.
+    let src = "(decl x :gamma 3 :alpha ((a string) (b int)) :beta 2)\n";
+    let out = assert_idempotent(src, &DialectConfig::default(), 80, &threshold_tables());
+    assert!(
+        !out.trim_end_matches('\n').contains('\n'),
+        "short threshold form must stay flat at width 80: {out}"
+    );
+    let alpha = out.find(":alpha").expect("alpha present");
+    let beta = out.find(":beta").expect("beta present");
+    let gamma = out.find(":gamma").expect("gamma present");
+    assert!(alpha < beta && beta < gamma, "options sorted: {out}");
+}
+
+#[test]
+fn threshold_hit_long_form_breaks_when_flat_overflows() {
+    // Same form, width 30: the flat text overflows, so the threshold applies
+    // and the form lays out multiline with options still canonical.
+    let src = "(decl x :gamma 3 :alpha ((a string) (b int)) :beta 2)\n";
+    let out = assert_idempotent(src, &DialectConfig::default(), 30, &threshold_tables());
+    assert!(
+        out.trim_end_matches('\n').contains('\n'),
+        "overflowing threshold form must break: {out}"
+    );
+    let alpha = out.find(":alpha").expect("alpha present");
+    let beta = out.find(":beta").expect("beta present");
+    let gamma = out.find(":gamma").expect("gamma present");
+    assert!(alpha < beta && beta < gamma, "options sorted in multiline: {out}");
 }
 
 #[test]

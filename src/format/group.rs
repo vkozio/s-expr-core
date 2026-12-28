@@ -780,12 +780,29 @@ impl<'a> Printer<'a> {
                     return;
                 }
 
-                let force_multi = self.must_be_multiline(node);
+                // The option-count threshold is a breaking hint, not a mandate:
+                // a short form that fits renders flat (sorted when ordered)
+                // regardless of how many options it carries. The threshold
+                // only withholds the flat rendering when the flat text would
+                // overflow the width, in which case the generic multiline
+                // printer below lays the options out one per line.
+                let threshold_hit = {
+                    let limit = self
+                        .lang
+                        .keyword_options_at_least(head)
+                        .unwrap_or(DEFAULT_BREAK_THRESHOLD);
+                    count_keyword_options(children) >= limit
+                };
+                let force_multi = self.must_be_multiline(node) && !threshold_hit;
                 if !force_multi {
                     // Ordered non-write forms render flat with options in
                     // canonical order (A7). Write heads and forms without an
                     // OrderSpec return None and use source-order flat rendering.
-                    if let Some(sorted) = self.render_flat_sorted(node, children) {
+                    // A threshold hit still renders flat here when it fits;
+                    // when it does not fit, fall through to multiline below.
+                    if let Some(sorted) = self.render_flat_sorted(node, children)
+                        && (!threshold_hit || self.fits_current_line(&sorted))
+                    {
                         self.out.push_str(&sorted);
                         return;
                     }
