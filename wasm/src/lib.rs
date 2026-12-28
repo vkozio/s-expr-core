@@ -4,8 +4,7 @@ use serde::Serialize;
 use serde_wasm_bindgen::to_value;
 
 use s_expr_core::{
-    parse, pretty_print, AtomKind, BracketKind, Expr, Node, ParseError, ParseErrorCode, Position,
-    Span,
+    parse, pretty_print, AtomKind, Expr, Node, ParseError, ParseErrorCode, Position, Span,
 };
 
 // JS-facing shapes
@@ -29,9 +28,12 @@ enum JsAtom {
     Symbol { value: String },
     String { value: String },
     Integer { value: i64 },
+    Unsigned { value: u64 },
     Float { value: f64 },
     Boolean { value: bool },
     Keyword { value: String },
+    Parameter { value: String },
+    Word { value: String },
 }
 
 #[derive(Serialize)]
@@ -77,9 +79,12 @@ fn js_atom(atom: AtomKind) -> JsAtom {
         AtomKind::Symbol(s) => JsAtom::Symbol { value: s },
         AtomKind::String(s) => JsAtom::String { value: s },
         AtomKind::Integer(i) => JsAtom::Integer { value: i },
+        AtomKind::Unsigned(u) => JsAtom::Unsigned { value: u },
         AtomKind::Float(f) => JsAtom::Float { value: f },
         AtomKind::Boolean(b) => JsAtom::Boolean { value: b },
         AtomKind::Keyword(k) => JsAtom::Keyword { value: k },
+        AtomKind::Parameter(p) => JsAtom::Parameter { value: p },
+        AtomKind::Word(w) => JsAtom::Word { value: w },
     }
 }
 
@@ -115,6 +120,10 @@ fn js_error(err: ParseError) -> JsValue {
         ParseErrorCode::UnterminatedBlockComment => "UnterminatedBlockComment",
         ParseErrorCode::InvalidAtom => "InvalidAtom",
         ParseErrorCode::LimitExceeded(_) => "LimitExceeded",
+        ParseErrorCode::UnknownOption => "UnknownOption",
+        ParseErrorCode::DuplicateOption => "DuplicateOption",
+        ParseErrorCode::MissingOptionValue => "MissingOptionValue",
+        ParseErrorCode::OddArguments => "OddArguments",
     }
     .to_string();
 
@@ -157,6 +166,7 @@ pub fn pretty_print_s_expr(input: &str) -> Result<String, JsValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use s_expr_core::BracketKind;
 
     #[test]
     fn js_position_and_span_match_core_values() {
